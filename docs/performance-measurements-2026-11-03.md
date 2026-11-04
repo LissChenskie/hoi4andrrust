@@ -34,7 +34,8 @@ with `HOI4_DATA` and `PROBE_DAYS`:
 | | first game day | later days |
 |---|---|---|
 | before | 30-33 s | 1.6-2.2 s per day |
-| after | 9.5-12 s | 0.27-0.30 s per day |
+| after the fixes above | 9.5-12 s | 0.27-0.30 s per day |
+| plus mission-only initialization for non-player countries | 1.2 s | 0.21-0.30 s per day |
 
 98 % of the time was `tick_decisions`. Causes, in order of impact:
 
@@ -51,7 +52,12 @@ with `HOI4_DATA` and `PROBE_DAYS`:
 4. Read-only trigger checks cloned the whole country state (`research`); `research_ro` borrows the
    session copy when its date and flags are current.
 
-Still open: the one-time `initialize_decisions` (about 8-9 s here) evaluates 3158 decisions for each
-of 308 countries; AI countries only need the ~400 mission decisions.
+5. `initialize_decisions` evaluated all 3158 decisions for each of 308 countries (8-9 s, once). Countries
+   that the player does not control are only ever asked about mission decisions (`days_mission_timeout`,
+   about 13 %), so they now get just those, and everything else is evaluated on demand. The player's country,
+   and every country when no player is set, is still initialized in full. Recorded errors: 3167.
+
+Still open: 0.2-0.3 s per game day at 308 countries is still too much for fast game speeds on a phone
+(at one day per second it is a quarter of a core on a desktop; speed 5 is far above that).
 Numbers are the dev profile on a desktop CPU; a phone will be slower. Not measured: divisions in the
 real game (every refresh above also scales with them).

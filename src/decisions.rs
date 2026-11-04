@@ -21,6 +21,8 @@ pub struct DecisionRuntime {
     /// `allowed` is a campaign-start snapshot, not a dynamic availability test.
     pub allowed: BTreeMap<String, BTreeMap<String, bool>>,
     pub initialized: BTreeSet<String>,
+    /// Countries evaluated for mission decisions only (see `initialize_decisions`).
+    pub missions_initialized: BTreeSet<String>,
     pub allowed_errors: BTreeMap<String, BTreeMap<String, String>>,
     pub seeds: BTreeMap<String, BTreeMap<String, u64>>,
     pub failures: BTreeMap<String, BTreeMap<String, String>>,
@@ -63,6 +65,7 @@ impl DecisionRuntime {
         self.cooldowns.remove(t);
         self.allowed.remove(t);
         self.initialized.remove(t);
+        self.missions_initialized.remove(t);
         self.allowed_errors.remove(t);
         self.seeds.remove(t);
         self.failures.remove(t);
@@ -708,14 +711,26 @@ impl GameSession {
             .filter(|t| !self.campaign.inactive.contains(*t))
             .cloned()
             .collect();
+        // The player's country needs every decision (its screen lists them, and the
+        // cache is authoritative once initialized). Other countries are only ever
+        // asked about mission decisions (`days_mission_timeout`), about 13 % of all,
+        // so they get just those; everything else is evaluated on demand.
+        // Without a player (observer, headless runs) every country is initialized in full.
+        let player = self.player_country.clone();
         for t in tags {
-            if self.campaign.decisions.initialized.contains(&t) {
+            let full = player.as_deref().is_none_or(|p| p == t);
+            if self.campaign.decisions.initialized.contains(&t)
+                || (!full && self.campaign.decisions.missions_initialized.contains(&t))
+            {
                 continue;
             }
-            // Eligibility has no rewards; evaluate all definitions in ONE journal
+            // Eligibility has no rewards; evaluate the definitions in ONE journal
             // per country and retain only true IDs plus explicit unknowns.
             let _ = self.campaign_transaction(cat, rules, |j| {
-                for id in cat.scripts.decisions.keys() {
+                for (id, record) in cat.scripts.decisions.iter() {
+                    if !full && pdx::atom(&record.raw, "days_mission_timeout").is_none() {
+                        continue;
+                    }
                     j.budget = STEPS;
                     if let Err(e) = j.decision_allowed(&t, id) {
                         j.state
@@ -731,7 +746,11 @@ impl GameSession {
                 if let Some(allowed) = state.allowed.get_mut(&t) {
                     allowed.retain(|_, value| *value);
                 }
-                state.initialized.insert(t.clone());
+                if full {
+                    state.initialized.insert(t.clone());
+                } else {
+                    state.missions_initialized.insert(t.clone());
+                }
                 Ok(())
             });
         }
@@ -805,7 +824,8 @@ impl GameSession {
                     .active
                     .get(&t)
                     .is_some_and(|m| m.contains_key(&id))
-                    && self.campaign.decisions.initialized.contains(&t)
+                    && (self.campaign.decisions.initialized.contains(&t)
+                        || self.campaign.decisions.missions_initialized.contains(&t))
                     && !self
                         .campaign
                         .decisions
@@ -1118,6 +1138,32 @@ mod tests {
         let before = d.failures.clone();
         tick(&mut s, &cat, 72);
         assert_eq!(s.campaign.decisions.failures, before);
+    }
+    /// With a player, other countries get only mission decisions evaluated up front;
+    /// the player's country gets all of them. Observer mode keeps initializing in full.
+    #[test]
+    fn non_player_countries_are_initialized_for_missions_only() {
+        let (mut s, cat) = fixture(
+            "mission={days_mission_timeout=10 allowed={always=yes}} plain={allowed={always=yes}}",
+        );
+        s.research.country_mut("B", 0, &Default::default());
+        s.player_country = Some("A".into());
+        tick(&mut s, &cat, 24);
+        let d = &s.campaign.decisions;
+        assert!(d.initialized.contains("A") && !d.initialized.contains("B"));
+        assert!(d.missions_initialized.contains("B"));
+        assert_eq!(d.allowed["A"].get("plain"), Some(&true));
+        assert_eq!(d.allowed["B"].get("mission"), Some(&true));
+        assert!(d.allowed["B"].get("plain").is_none(), "evaluated lazily, not up front");
+
+        let (mut s, cat) = fixture(
+            "mission={days_mission_timeout=10 allowed={always=yes}} plain={allowed={always=yes}}",
+        );
+        s.player_country = None;
+        tick(&mut s, &cat, 24);
+        assert!(s.campaign.decisions.initialized.contains("A"));
+        assert!(s.campaign.decisions.initialized.contains("B"));
+        assert!(s.campaign.decisions.missions_initialized.is_empty());
     }
     #[test]
     fn cancellation_wins_over_expiry_and_explicit_removal_grants_no_callbacks() {

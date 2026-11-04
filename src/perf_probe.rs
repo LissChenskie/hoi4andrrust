@@ -241,6 +241,7 @@ fn perf_probe_real_scripts_daily_cost() {
     let mut s = GameSession::new(world);
     s.clock.date = crate::game::GameDate::START;
     s.clock.paused = false;
+    s.player_country = tags.iter().find(|t| t.as_str() == "GER").cloned();
     s.initialize_research_dataset(&data, root);
     s.initialize_campaign_dynamic_history(cat, &rules);
     let (br, pr) = (BuildingRules::default(), ProductionRules::default());
