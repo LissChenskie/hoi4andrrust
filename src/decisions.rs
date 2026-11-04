@@ -69,6 +69,23 @@ impl DecisionRuntime {
         self.revision = self.revision.saturating_add(1);
     }
 }
+/// True when a top-level conjunct is `tag = X` (compared with the country's tag)
+/// or `original_tag = X` (compared with its original tag, when known) for a
+/// literal X that differs. Scope keywords are not literals and never match.
+fn names_other_country(block: &[Entry], tag: &str, original_tag: &str) -> bool {
+    block.iter().any(|e| {
+        let own = if e.key.eq_ignore_ascii_case("tag") {
+            tag
+        } else if e.key.eq_ignore_ascii_case("original_tag") && !original_tag.is_empty() {
+            original_tag
+        } else {
+            return false;
+        };
+        e.operator == "="
+            && e.atom()
+                .is_some_and(|raw| !["ROOT", "THIS", "FROM", "PREV"].contains(&raw) && raw != own)
+    })
+}
 fn flag(raw: &[Entry], k: &str, default: bool) -> bool {
     pdx::atom(raw, k).map_or(default, |v| v == "yes")
 }
@@ -115,9 +132,21 @@ impl Journal<'_> {
             .get(&record.category)
             .ok_or("Missing decision category")?;
         let ctx = Context::country(tag);
-        let value =
-            self.conditions(pdx::block(&category.raw, "allowed").unwrap_or(&[]), &ctx, 0)?
-                && self.conditions(pdx::block(&record.raw, "allowed").unwrap_or(&[]), &ctx, 0)?;
+        // A top-level `tag`/`original_tag` conjunct naming another country makes
+        // the whole block false. Decide that without evaluating the rest: the
+        // evaluator does not short-circuit, so an unsupported trigger elsewhere
+        // in the block (has_dlc, ...) used to turn every foreign decision into an
+        // error for every country.
+        let original_tag = self.research_ro(tag).context.original_tag.clone();
+        let foreign = [
+            pdx::block(&category.raw, "allowed").unwrap_or(&[]),
+            pdx::block(&record.raw, "allowed").unwrap_or(&[]),
+        ]
+        .iter()
+        .any(|b| names_other_country(b, tag, &original_tag));
+        let value = !foreign
+            && self.conditions(pdx::block(&category.raw, "allowed").unwrap_or(&[]), &ctx, 0)?
+            && self.conditions(pdx::block(&record.raw, "allowed").unwrap_or(&[]), &ctx, 0)?;
         self.state
             .to_mut()
             .decisions
@@ -731,13 +760,22 @@ impl GameSession {
             .filter(|t| !self.campaign.inactive.contains(*t))
             .cloned()
             .collect();
+        // The same for every country: scanning all definitions once, not once per country.
+        let mission_ids: Vec<&String> = if daily {
+            cat.scripts
+                .decisions
+                .iter()
+                .filter(|(_, record)| pdx::atom(&record.raw, "days_mission_timeout").is_some())
+                .map(|(id, _)| id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         for t in tags {
             let ids: Vec<_> = if daily {
-                cat.scripts
-                    .decisions
+                mission_ids
                     .iter()
-                    .filter(|(_, record)| pdx::atom(&record.raw, "days_mission_timeout").is_some())
-                    .map(|(id, _)| id)
+                    .copied()
                     .chain(
                         self.campaign
                             .decisions
@@ -780,6 +818,59 @@ impl GameSession {
                         .allowed_errors
                         .get(&t)
                         .is_some_and(|m| m.contains_key(&id))
+                {
+                    continue;
+                }
+                // A decision that is not active and whose start-only eligibility is a
+                // known error has that same error on every pass: once it is recorded
+                // there is nothing left to learn from running it again.
+                if !self
+                    .campaign
+                    .decisions
+                    .active
+                    .get(&t)
+                    .is_some_and(|m| m.contains_key(&id))
+                    && self
+                        .campaign
+                        .decisions
+                        .allowed_errors
+                        .get(&t)
+                        .and_then(|m| m.get(&id))
+                        .is_some_and(|error| {
+                            self.campaign
+                                .decisions
+                                .failures
+                                .get(&t)
+                                .and_then(|m| m.get(&id))
+                                == Some(error)
+                        })
+                {
+                    continue;
+                }
+                // Outside the daily pass update_decision only checks the deadline of
+                // an active decision, so a transaction is needed only once it has
+                // passed. Keep running it for unknown definitions and for IDs with a
+                // recorded failure, which the full path reports and clears.
+                if !daily
+                    && cat.scripts.decisions.contains_key(&id)
+                    && !self
+                        .campaign
+                        .decisions
+                        .failures
+                        .get(&t)
+                        .is_some_and(|m| m.contains_key(&id))
+                    && !self
+                        .campaign
+                        .decisions
+                        .active
+                        .get(&t)
+                        .and_then(|m| m.get(&id))
+                        .is_some_and(|job| {
+                            job.blocked.is_none()
+                                && job
+                                    .deadline
+                                    .is_some_and(|due| due <= self.clock.elapsed_hours)
+                        })
                 {
                     continue;
                 }
@@ -1003,6 +1094,30 @@ mod tests {
         assert!(!s.campaign.decisions.active["A"]["m"].mission);
         tick(&mut s, &cat, 72);
         assert_eq!(power(&s), 101.);
+    }
+    /// A decision for another country is simply not allowed; before, an
+    /// unsupported trigger anywhere in its block (has_dlc, ...) made it an error for
+    /// every country. The country's own decisions keep their honest error.
+    #[test]
+    fn foreign_tag_decisions_are_false_while_own_unsupported_ones_stay_errors() {
+        let (mut s, cat) = fixture(
+            "foreign={allowed={totally_unknown_trigger=yes original_tag=ZZZ}} own={allowed={totally_unknown_trigger=yes original_tag=A}} plain={allowed={original_tag=A}}",
+        );
+        s.research.country_mut("A", 0, &Default::default()).context.original_tag = "A".into();
+        tick(&mut s, &cat, 24);
+        let d = &s.campaign.decisions;
+        assert!(!d.allowed["A"].get("foreign").copied().unwrap_or(false));
+        assert!(d.allowed_errors["A"].get("foreign").is_none());
+        assert_eq!(d.allowed["A"].get("plain"), Some(&true));
+        assert!(
+            d.allowed_errors["A"]["own"].contains("totally_unknown_trigger"),
+            "{:?}",
+            d.allowed_errors["A"]
+        );
+        // The recorded failure is stable across later days (not re-run each day).
+        let before = d.failures.clone();
+        tick(&mut s, &cat, 72);
+        assert_eq!(s.campaign.decisions.failures, before);
     }
     #[test]
     fn cancellation_wins_over_expiry_and_explicit_removal_grants_no_callbacks() {

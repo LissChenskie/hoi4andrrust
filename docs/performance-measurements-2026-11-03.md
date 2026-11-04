@@ -20,3 +20,38 @@ Caveats: every division in the test is outside any army, which overstates the le
 Rendering, UI, the logistics ticks driven by the session and the Android CPU are not included.
 Frame-level numbers from the device are still needed: F3 or `HOI4_PROFILE=1` writes `perf.log`.
 No optimisation of the war tick has been done yet.
+
+## The freeze when time is switched on (found from the user's perf.log, 3 November 2026)
+
+`perf.log` from the device showed ordinary frames at 3-5 ms CPU and two frames whose `simulation`
+section took 62 s and 77 s. Frame time is not the cause: one frame may run up to 192 game hours
+(`MAX_HOURLY_TICKS_PER_FRAME`), and each tick was very expensive with the real scripts.
+
+Reproduced headless with the user's real 1.15.4 scripts on a synthetic world of one state per real
+country (308 countries); `cargo test --bin hoi4-mobile perf_probe_real_scripts -- --ignored --nocapture`
+with `HOI4_DATA` and `PROBE_DAYS`:
+
+| | first game day | later days |
+|---|---|---|
+| before | 30-33 s | 1.6-2.2 s per day |
+| after | 9.5-12 s | 0.27-0.30 s per day |
+
+98 % of the time was `tick_decisions`. Causes, in order of impact:
+
+1. `has_dlc` is unsupported while the DLC selection is unverified, so every decision whose `allowed`
+   block mentions it was an error for every one of the 308 countries (380k recorded errors) even
+   though it names one country. The evaluator does not short-circuit. A top-level `tag`/`original_tag`
+   conjunct naming another country now decides the block is false; errors dropped to 89k.
+2. Each of those errors was re-run through a full transaction every day (about 47,600 per day).
+   An unchanged recorded failure of an inactive decision is no longer re-run; outside the daily pass
+   an active decision is only touched once its deadline has passed.
+3. Every transaction, even a no-op, recomputed modifiers for all countries, command bonuses for all
+   divisions and building slots for all states, and copied the global flags into all 308 countries.
+   These now run only when the transaction changed their inputs.
+4. Read-only trigger checks cloned the whole country state (`research`); `research_ro` borrows the
+   session copy when its date and flags are current.
+
+Still open: the one-time `initialize_decisions` (about 8-9 s here) evaluates 3158 decisions for each
+of 308 countries; AI countries only need the ~400 mission decisions.
+Numbers are the dev profile on a desktop CPU; a phone will be slower. Not measured: divisions in the
+real game (every refresh above also scales with them).

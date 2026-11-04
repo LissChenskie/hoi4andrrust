@@ -92,7 +92,7 @@ pub struct PendingEvent {
     pub source: String,
     pub options: Vec<Vec<Entry>>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicModifier {
     pub begun: u64,
     pub expires: Option<u64>,
@@ -460,6 +460,20 @@ impl<'a> Journal<'a> {
             .or_else(|| self.s.research.country(t))
             .map_or(0., |r| r.modifier(key))
     }
+    /// Read-only view of a country in the same environment `research` gives
+    /// (current date, this transaction's global flags). It borrows the session's
+    /// copy when that already matches instead of cloning the whole country for a
+    /// read; otherwise it falls back to the staged copy.
+    fn research_ro(&mut self, t: &str) -> &CountryResearch {
+        let session_copy_is_current = !self.research.contains_key(t)
+            && self.s.research.country(t).is_some_and(|c| {
+                c.context.date == Some(self.s.clock.date) && c.context.global_flags == self.globals
+            });
+        if session_copy_is_current {
+            return self.s.research.country(t).expect("checked above");
+        }
+        self.research(t)
+    }
     fn research(&mut self, t: &str) -> &mut CountryResearch {
         let c = self.research.entry(t.into()).or_insert_with(|| {
             self.s.research.country(t).cloned().unwrap_or_else(|| {
@@ -527,7 +541,7 @@ impl<'a> Journal<'a> {
         } else {
             (self.tag(c)?, name)
         };
-        self.research(&t)
+        self.research_ro(&t)
             .context
             .variables
             .get(key)
@@ -753,7 +767,7 @@ impl<'a> Journal<'a> {
                         .iter()
                         .find(|e| e.key == "progress")
                         .ok_or("Progress comparator missing")?;
-                    let progress = if self.research(&t).context.completed_focuses.contains(id) {
+                    let progress = if self.research_ro(&t).context.completed_focuses.contains(id) {
                         1.
                     } else {
                         self.state
@@ -776,7 +790,7 @@ impl<'a> Journal<'a> {
                 }
                 "has_completed_focus" => {
                     let t = self.tag(c)?;
-                    self.research(&t)
+                    self.research_ro(&t)
                         .context
                         .completed_focuses
                         .contains(atom(e)?)
@@ -814,7 +828,7 @@ impl<'a> Journal<'a> {
                     if e.key == "tag" {
                         tag == target
                     } else {
-                        self.research(&tag).context.original_tag == target
+                        self.research_ro(&tag).context.original_tag == target
                     }
                 }
                 "is_core_of" | "is_claimed_by" | "is_owned_by" | "is_controlled_by"
@@ -909,7 +923,7 @@ impl<'a> Journal<'a> {
                 }
                 _ => {
                     let t = self.tag(c)?;
-                    crate::research_script::evaluate(std::slice::from_ref(e), self.research(&t))
+                    crate::research_script::evaluate(std::slice::from_ref(e), self.research_ro(&t))
                         .ok_or_else(|| format!("Unknown predicate {}", e.key))?
                 }
             };
@@ -1689,16 +1703,38 @@ impl GameSession {
             globals,
             ..
         } = j;
+        // Modifiers, command bonuses and building slots depend only on the data
+        // below; most transactions (decision checks, cached eligibility) change
+        // none of it and used to pay for a full recompute of every country,
+        // every division and every state.
+        let world_touched = !research.is_empty()
+            || !stock.is_empty()
+            || !men.is_empty()
+            || !xp.is_empty()
+            || !economy.is_empty()
+            || !relations.is_empty()
+            || !retired.is_empty();
+        let campaign_inputs_changed = matches!(
+            &state,
+            Cow::Owned(st) if st.dynamic_modifiers != self.campaign.dynamic_modifiers
+                || st.extra_shared_slots != self.campaign.extra_shared_slots
+        );
         if let Cow::Owned(state) = state {
             self.campaign = state;
         }
+        // Every country context mirrors the global flags (synced at start-up and
+        // after every change), so the copy into all countries is needed only when
+        // the set actually changed. Doing it on every transaction cost O(countries).
+        let globals_changed = globals != self.research.global_flags;
         self.research.global_flags = globals;
         for (t, mut r) in research {
             r.revision = r.revision.saturating_add(1);
             self.research.countries.insert(t, r);
         }
-        for r in self.research.countries.values_mut() {
-            r.context.global_flags = self.research.global_flags.clone();
+        if globals_changed {
+            for r in self.research.countries.values_mut() {
+                r.context.global_flags = self.research.global_flags.clone();
+            }
         }
         for (t, p) in stock {
             self.production.by_country.insert(t, p);
@@ -1733,23 +1769,25 @@ impl GameSession {
             self.military.abilities.cooldowns.remove(&id);
             self.military.command.revision = self.military.command.revision.saturating_add(1);
         }
-        self.military.refresh_modifiers(&self.research);
-        let bonuses: Vec<_> = self
-            .military
-            .divisions
-            .keys()
-            .map(|id| {
-                let mut b = self.military.command.bonuses(*id);
-                b.add(self.military.hq_bonus(*id), 1.);
-                (*id, b, self.military.unit_ability_modifiers(*id))
-            })
-            .collect();
-        for (id, b, a) in bonuses {
-            let d = self.military.divisions.get_mut(&id).unwrap();
-            d.command = b;
-            d.ability_modifiers = a;
+        if world_touched || globals_changed || campaign_inputs_changed {
+            self.military.refresh_modifiers(&self.research);
+            let bonuses: Vec<_> = self
+                .military
+                .divisions
+                .keys()
+                .map(|id| {
+                    let mut b = self.military.command.bonuses(*id);
+                    b.add(self.military.hq_bonus(*id), 1.);
+                    (*id, b, self.military.unit_ability_modifiers(*id))
+                })
+                .collect();
+            for (id, b, a) in bonuses {
+                let d = self.military.divisions.get_mut(&id).unwrap();
+                d.command = b;
+                d.ability_modifiers = a;
+            }
+            self.refresh_research_building_slots();
         }
-        self.refresh_research_building_slots();
         self.campaign.decisions.revision = self.campaign.decisions.revision.saturating_add(1);
         Ok(result)
     }

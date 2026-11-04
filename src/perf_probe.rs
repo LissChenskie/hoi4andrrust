@@ -210,3 +210,108 @@ fn perf_probe_war_with_many_divisions() {
         );
     }
 }
+
+/// Daily cost with the REAL scripts (decisions, events, on_actions, focuses)
+/// but a synthetic world of one state per real country. Needs HOI4_DATA.
+#[test]
+#[ignore]
+fn perf_probe_real_scripts_daily_cost() {
+    use hoi4_mobile::research_import::ResearchDataset;
+    let root = std::env::var("HOI4_DATA").expect("set HOI4_DATA");
+    let root = std::path::Path::new(&root);
+    let data = ResearchDataset::load(root, true).unwrap();
+    let (cat, rules) = (&data.registry, data.rules);
+    let tags: Vec<String> = data.histories.keys().cloned().collect();
+    let mut province_to_state = HashMap::new();
+    let mut owners = HashMap::new();
+    let mut economy = HashMap::new();
+    for (i, tag) in tags.iter().enumerate() {
+        let id = i as u32 + 1;
+        province_to_state.insert(id * 10 + 1, id);
+        owners.insert(id, tag.clone());
+        economy.insert(id, StateEconomy { civilian_factories: 6, military_factories: 2, ..Default::default() });
+    }
+    let world = World::from_map_data(
+        &province_to_state,
+        &owners,
+        &HashMap::new(),
+        &economy,
+        &HashMap::new(),
+    );
+    let mut s = GameSession::new(world);
+    s.clock.date = crate::game::GameDate::START;
+    s.clock.paused = false;
+    s.initialize_research_dataset(&data, root);
+    s.initialize_campaign_dynamic_history(cat, &rules);
+    let (br, pr) = (BuildingRules::default(), ProductionRules::default());
+    let started = Instant::now();
+    let mut days: Vec<(f64, String)> = Vec::new();
+    let max_days: usize = std::env::var("PROBE_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+    for day in 0..max_days {
+        let t = Instant::now();
+        for _ in 0..24 {
+            s.advance_one_hour(&br, &pr, cat, &rules);
+        }
+        days.push((t.elapsed().as_secs_f64() * 1000.0, format!("{:?}", s.clock.date)));
+        if started.elapsed().as_secs() > 150 {
+            println!("stopped after {} days (time budget)", day + 1);
+            break;
+        }
+    }
+    let total: f64 = days.iter().map(|d| d.0).sum();
+    let mut slow = days.clone();
+    slow.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("{} countries, {} days, {:.0} ms total, {:.1} ms average per day", tags.len(), days.len(), total, total / days.len() as f64);
+    report_all();
+    {
+        let errors = &s.campaign.decisions.allowed_errors;
+        let total: usize = errors.values().map(|m| m.len()).sum();
+        let mut histogram = std::collections::BTreeMap::<String, usize>::new();
+        for m in errors.values() {
+            for e in m.values() {
+                *histogram.entry(e.chars().take(70).collect()).or_default() += 1;
+            }
+        }
+        let mut top: Vec<_> = histogram.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        let allowed_true: usize = s.campaign.decisions.allowed.values().map(|m| m.values().filter(|v| **v).count()).sum();
+        println!("allowed_errors entries: {total}, allowed=true entries: {allowed_true}, countries with errors: {}", errors.len());
+        for (e, n) in top.iter().take(10) {
+            println!("   {n:6} {e}");
+        }
+    }
+    for (ms, date) in slow.iter().take(8) {
+        println!("   slowest: {ms:9.1} ms  ending {date}");
+    }
+}
+
+thread_local! {
+    static MARKS: std::cell::RefCell<(Option<Instant>, std::collections::BTreeMap<&'static str, f64>)> =
+        std::cell::RefCell::new((None, Default::default()));
+    static COUNTS: std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>> = Default::default();
+}
+pub fn mark(name: &'static str) {
+    MARKS.with(|m| {
+        let mut m = m.borrow_mut();
+        let now = Instant::now();
+        if let Some(prev) = m.0 {
+            *m.1.entry(name).or_default() += now.duration_since(prev).as_secs_f64() * 1000.0;
+        }
+        m.0 = Some(now);
+    });
+}
+pub fn count(name: &'static str) {
+    COUNTS.with(|c| *c.borrow_mut().entry(name).or_default() += 1);
+}
+pub fn report_all() {
+    MARKS.with(|m| {
+        for (k, t) in m.borrow().1.iter() {
+            println!("      {k:<26} {:.0} ms", t);
+        }
+    });
+    COUNTS.with(|c| {
+        for (k, v) in c.borrow().iter() {
+            println!("      count {k}: {v}");
+        }
+    });
+}
