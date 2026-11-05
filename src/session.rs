@@ -456,15 +456,21 @@ impl GameSession {
         self.tick_dynamic_modifiers(catalogue, research);
         self.tick_politics(catalogue);
         self.tick_focuses(catalogue, research);
+        let weekly_ai = self.research.day_index % 7 == 0;
+        let mut ai_tags = Vec::new();
         for tag in &tags {
             self.research.country_mut(tag, 0, research);
             self.research
                 .tick_country(tag, catalogue, research, completed_day);
-            if self.research.day_index % 7 == 0 && self.player_country.as_ref() != Some(tag) {
-                self.research
-                    .ai_choose(tag, catalogue, research, self.clock.date);
+            if weekly_ai && self.player_country.as_ref() != Some(tag) {
+                ai_tags.push(tag.clone());
             }
         }
+        // After all daily ticks: a country's choice depends only on its own state,
+        // so this runs on several threads with the same result as the old
+        // per-country interleaving.
+        self.research
+            .ai_choose_many(&ai_tags, catalogue, research, self.clock.date);
         self.research.day_index += 1;
         self.refresh_research_contexts();
         self.refresh_research_building_slots();

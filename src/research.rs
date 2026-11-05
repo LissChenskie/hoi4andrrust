@@ -1212,9 +1212,38 @@ impl ResearchWorld {
         rules: &ResearchRules,
         date: GameDate,
     ) {
-        let Some(country) = self.countries.get_mut(tag) else {
-            return;
-        };
+        if let Some(country) = self.countries.get_mut(tag) {
+            Self::ai_choose_country(country, catalogue, rules, date);
+        }
+    }
+
+    /// `ai_choose` for many countries at once. It reads and writes nothing but the
+    /// country itself (plus the shared catalogue, rules and date), so countries are
+    /// processed on separate threads with exactly the same result as one after
+    /// another.
+    pub fn ai_choose_many(
+        &mut self,
+        tags: &[String],
+        catalogue: &ResearchCatalogue,
+        rules: &ResearchRules,
+        date: GameDate,
+    ) {
+        let mut jobs: Vec<(String, CountryResearch)> = tags
+            .iter()
+            .filter_map(|t| self.countries.remove(t).map(|c| (t.clone(), c)))
+            .collect();
+        crate::parallel::for_each_mut(&mut jobs, |(_, country)| {
+            Self::ai_choose_country(country, catalogue, rules, date);
+        });
+        self.countries.extend(jobs);
+    }
+
+    fn ai_choose_country(
+        country: &mut CountryResearch,
+        catalogue: &ResearchCatalogue,
+        rules: &ResearchRules,
+        date: GameDate,
+    ) {
         for index in 0..country.slots.len() {
             if country.slots[index].active.is_some() {
                 continue;
@@ -1240,6 +1269,52 @@ impl ResearchWorld {
 
 #[cfg(test)]
 mod tests {
+    /// Parallel AI research choice must equal the sequential one exactly, for any
+    /// thread count: countries are independent.
+    #[test]
+    fn ai_choose_many_matches_sequential_for_any_thread_count() {
+        let mut cat = ResearchCatalogue::default();
+        for i in 0..40u32 {
+            let mut t = Technology::sample(&format!("t{i}"), 1936 + i % 5, 0.3 + f64::from(i) * 0.01);
+            t.ai_weight = 1.0 + f64::from((i * 7) % 11);
+            if i >= 8 {
+                t.prerequisites.insert(format!("t{}", i - 8));
+            }
+            cat.insert(t).unwrap();
+        }
+        cat.validate().unwrap();
+        let rules = ResearchRules::default();
+        let build = || {
+            let mut w = ResearchWorld::default();
+            for n in 0..37 {
+                let c = w.country_mut(&format!("C{n:02}"), 1 + n % 4, &rules);
+                // Different starting positions so the countries really differ.
+                for i in 0..(n % 5) {
+                    c.researched.insert(format!("t{i}"));
+                }
+            }
+            w
+        };
+        let tags: Vec<String> = (0..37).map(|n| format!("C{n:02}")).collect();
+        let date = GameDate::START;
+        let mut sequential = build();
+        for tag in &tags {
+            sequential.ai_choose(tag, &cat, &rules, date);
+        }
+        let reference = serde_json::to_string(&sequential.countries).unwrap();
+        assert!(
+            sequential.countries.values().any(|c| c.slots.iter().any(|s| s.active.is_some())),
+            "the test must actually start research"
+        );
+        for threads in [1, 2, 4, 8] {
+            crate::parallel::set_thread_override(Some(threads));
+            let mut w = build();
+            w.ai_choose_many(&tags, &cat, &rules, date);
+            assert_eq!(serde_json::to_string(&w.countries).unwrap(), reference, "{threads} threads");
+        }
+        crate::parallel::set_thread_override(None);
+    }
+
     use super::*;
     fn tree() -> ResearchCatalogue {
         let mut tree = ResearchCatalogue::default();

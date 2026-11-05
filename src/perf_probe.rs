@@ -316,3 +316,56 @@ pub fn report_all() {
         }
     });
 }
+
+/// The whole simulation, run with 1 thread and with 4, must end in an identical
+/// state (research and campaign). Real scripts; needs HOI4_DATA. 9 days include
+/// the weekly parallel AI research pass.
+#[test]
+#[ignore]
+fn real_scripts_threading_is_bit_identical() {
+    use hoi4_mobile::research_import::ResearchDataset;
+    let root = std::env::var("HOI4_DATA").expect("set HOI4_DATA");
+    let root = std::path::Path::new(&root);
+    let data = ResearchDataset::load(root, true).unwrap();
+    let (cat, rules) = (&data.registry, data.rules);
+    let tags: Vec<String> = data.histories.keys().cloned().collect();
+    let run = |threads: usize| {
+        hoi4_mobile::parallel::set_thread_override(Some(threads));
+        let mut province_to_state = HashMap::new();
+        let mut owners = HashMap::new();
+        let mut economy = HashMap::new();
+        for (i, tag) in tags.iter().enumerate() {
+            let id = i as u32 + 1;
+            province_to_state.insert(id * 10 + 1, id);
+            owners.insert(id, tag.clone());
+            economy.insert(id, StateEconomy { civilian_factories: 6, military_factories: 2, ..Default::default() });
+        }
+        let world = World::from_map_data(&province_to_state, &owners, &HashMap::new(), &economy, &HashMap::new());
+        let mut s = GameSession::new(world);
+        s.clock.date = crate::game::GameDate::START;
+        s.clock.paused = false;
+        s.player_country = tags.iter().find(|t| t.as_str() == "GER").cloned();
+        s.initialize_research_dataset(&data, root);
+        s.initialize_campaign_dynamic_history(cat, &rules);
+        let (br, pr) = (BuildingRules::default(), ProductionRules::default());
+        let started = Instant::now();
+        for _ in 0..9 * 24 {
+            s.advance_one_hour(&br, &pr, cat, &rules);
+        }
+        let research = serde_json::to_string(&s.research).unwrap();
+        let campaign = serde_json::to_string(&s.campaign).unwrap();
+        let started_research: usize = s
+            .research
+            .countries
+            .values()
+            .map(|c| c.slots.iter().filter(|x| x.active.is_some()).count())
+            .sum();
+        println!("{threads} threads: {:.1} s, {started_research} research slots busy, research {} bytes, campaign {} bytes", started.elapsed().as_secs_f64(), research.len(), campaign.len());
+        (research, campaign)
+    };
+    let one = run(1);
+    let four = run(4);
+    hoi4_mobile::parallel::set_thread_override(None);
+    assert!(one.0 == four.0, "research state differs between 1 and 4 threads");
+    assert!(one.1 == four.1, "campaign state differs between 1 and 4 threads");
+}

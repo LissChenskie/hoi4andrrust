@@ -61,3 +61,29 @@ Still open: 0.2-0.3 s per game day at 308 countries is still too much for fast g
 (at one day per second it is a quarter of a core on a desktop; speed 5 is far above that).
 Numbers are the dev profile on a desktop CPU; a phone will be slower. Not measured: divisions in the
 real game (every refresh above also scales with them).
+
+## Threads (3 November 2026)
+
+Before this change the game ran on one thread: no `std::thread`, no rayon, no channels anywhere in `src/`.
+Target device: Exynos 9611 = 4x Cortex-A73 + 4x Cortex-A53 (the first note of this file said 2+6, which was wrong).
+
+`src/parallel.rs` (std only, no new dependency): `for_each_mut` hands chunks of a slice to worker threads
+from a shared queue. Contract: every item is processed by exactly one thread, independently, so the result
+never depends on the thread count or on scheduling; callers merge in a fixed order. Thread count:
+`HOI4_THREADS`, else the core count (at most 8). Worker stack 16 MiB (script parsing and evaluation recurse).
+
+First use: the weekly AI research choice (`ResearchWorld::ai_choose_many`). It touches only the country
+itself, so it is exact. The daily `tick_country` stays sequential because it can clear global flags that the
+next country reads.
+
+Verification: unit tests (any thread count gives the same output), a test that `ai_choose_many` equals the
+sequential `ai_choose` for 1, 2, 4 and 8 threads, and an ignored real-data probe
+(`real_scripts_threading_is_bit_identical`, needs `HOI4_DATA`): 9 game days of the user's 1.15.4 scripts,
+308 countries, 1 thread vs 4 threads, research state (6.6 MB) and campaign state (1.1 MB) byte-identical.
+
+NOT measured: any speed-up. The machine used for development has one core, so the 4-thread run is
+slower there (thread overhead only). The gain has to be measured on a multi-core device.
+
+Next candidates, in order of how much each costs now: the daily decision checks (needs `GameSession` to be
+`Sync`: the only obstacle is the `RefCell` control cache in `World`), the per-country part of the
+production/construction daily loops, and map preparation for drawing (which is 80 % of ordinary frame CPU).
