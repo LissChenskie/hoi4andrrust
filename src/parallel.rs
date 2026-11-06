@@ -69,6 +69,27 @@ pub fn for_each_mut_with<T: Send>(threads: usize, items: &mut [T], f: impl Fn(&m
     });
 }
 
+/// Below this many items the work is done on the calling thread: starting threads
+/// costs more than it saves.
+pub const MIN_PARALLEL_ITEMS: usize = 256;
+
+/// `items.iter().map(f).collect()` on several threads. Output order is the input
+/// order, so the result is identical for any thread count.
+pub fn map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    map_with(thread_budget(), items, f)
+}
+
+pub fn map_with<T: Sync, R: Send>(threads: usize, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if threads <= 1 || items.len() < MIN_PARALLEL_ITEMS {
+        return items.iter().map(f).collect();
+    }
+    let mut jobs: Vec<(&T, Option<R>)> = items.iter().map(|t| (t, None)).collect();
+    for_each_mut_with(threads, &mut jobs, |(item, out)| *out = Some(f(item)));
+    jobs.into_iter()
+        .map(|(_, r)| r.expect("every item is processed exactly once"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +123,18 @@ mod tests {
         let mut data = vec![0u32; 777];
         for_each_mut_with(6, &mut data, |x| *x += 1);
         assert!(data.iter().all(|x| *x == 1));
+    }
+
+    #[test]
+    fn map_keeps_input_order_for_any_thread_count() {
+        let items: Vec<u64> = (0..2000).collect();
+        let reference: Vec<u64> = items.iter().map(|x| cost(*x)).collect();
+        for threads in [1, 2, 4, 8] {
+            assert_eq!(map_with(threads, &items, |x| cost(*x)), reference, "{threads} threads");
+        }
+        // Below the threshold the work stays on the calling thread.
+        let few: Vec<u64> = (0..10).collect();
+        assert_eq!(map_with(8, &few, |x| x + 1), (1..=10).collect::<Vec<u64>>());
     }
 
     #[test]

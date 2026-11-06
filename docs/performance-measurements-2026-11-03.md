@@ -84,6 +84,18 @@ sequential `ai_choose` for 1, 2, 4 and 8 threads, and an ignored real-data probe
 NOT measured: any speed-up. The machine used for development has one core, so the 4-thread run is
 slower there (thread overhead only). The gain has to be measured on a multi-core device.
 
-Next candidates, in order of how much each costs now: the daily decision checks (needs `GameSession` to be
-`Sync`: the only obstacle is the `RefCell` control cache in `World`), the per-country part of the
-production/construction daily loops, and map preparation for drawing (which is 80 % of ordinary frame CPU).
+`GameSession` is now `Send + Sync` (the only obstacle was the `RefCell` control cache in `World`, now a
+`RwLock` holder; a compile-time test guards it). Second use: the hourly recomputation of command bonuses for
+every division in `Warfare::tick_hour` (1.3 ms per game hour at 4000 divisions in the war probe) runs through
+`parallel::map`, an order-preserving parallel map that stays on the calling thread below 256 items.
+Test: 960 divisions with real battles over 48 game hours end in byte-identical `Warfare` state for 1, 4 and 8
+threads.
+
+Threads are started per call (scoped threads), not kept in a pool; that costs a few tens of microseconds
+per thread and is why small inputs run serially. A persistent pool would need `unsafe` or a different design
+and was not attempted.
+
+Next candidates, in order of how much each costs now: the daily decision checks (an exact scheme exists:
+evaluate candidates in parallel against a snapshot, commit the first one that would change something,
+re-evaluate the rest; worth it only if few candidates change anything per day), the per-country part of the
+production/construction daily loops, and map preparation for drawing (80 % of ordinary frame CPU).

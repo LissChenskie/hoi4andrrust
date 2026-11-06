@@ -369,3 +369,67 @@ fn real_scripts_threading_is_bit_identical() {
     assert!(one.0 == four.0, "research state differs between 1 and 4 threads");
     assert!(one.1 == four.1, "campaign state differs between 1 and 4 threads");
 }
+
+/// The war simulation (command bonuses are computed on several threads) must end
+/// in the same state for any thread count. 960 divisions so the parallel path
+/// (threshold 256) is really used.
+#[test]
+fn war_results_do_not_depend_on_thread_count() {
+    use crate::game::GameDate;
+    use crate::map_graph::MapGraph;
+    use crate::warfare::Warfare;
+    let (w, h) = (60u32, 40u32);
+    let mut rgba = Vec::new();
+    let mut csv = String::new();
+    for id in 1..=w * h {
+        let (r, g) = ((id % 256) as u8, (id / 256) as u8);
+        rgba.extend([r, g, 7, 255]);
+        csv.push_str(&format!("{id};{r};{g};7;land;false;plains;1\n"));
+    }
+    let graph = MapGraph::from_rgba(w, h, &rgba, &csv, false).unwrap();
+    let run = |threads: usize| {
+        hoi4_mobile::parallel::set_thread_override(Some(threads));
+        let mut membership = HashMap::new();
+        let mut owners = HashMap::new();
+        for id in 1..=w * h {
+            let state = (id - 1) / 4 + 1;
+            membership.insert(id, state);
+            let x = (id - 1) % w;
+            owners.insert(state, if x < w / 2 { "A" } else { "B" }.to_owned());
+        }
+        let mut world = World::from_map_data(&membership, &owners, &HashMap::new(), &HashMap::new(), &HashMap::new());
+        world.geography = graph.clone();
+        let mut catalogue = crate::military_model::tests::catalogue();
+        catalogue.rules.pixels_to_km = Some(1.0);
+        catalogue.rules.minimum_hours = 1;
+        let mut war = Warfare::new(catalogue);
+        let mut next = 1u64;
+        for side in ["A", "B"] {
+            for dx in 0..12u32 {
+                for y in 0..h {
+                    let x = if side == "A" { w / 2 - 1 - dx } else { w / 2 + dx };
+                    let mut d = crate::military_model::tests::division(next, side, y * w + x + 1);
+                    d.derived.stats.speed = 4.0;
+                    war.divisions.insert(next, d);
+                    next += 1;
+                }
+            }
+        }
+        war.declare_war("A", "B", &world).unwrap();
+        for hour in 0..48u64 {
+            if hour % 24 == 0 {
+                for y in 0..h {
+                    let _ = war.attack("A", &[u64::from(y) + 1], y * w + w / 2 + 1, &world);
+                }
+            }
+            war.tick_hour(&mut world, GameDate::START, (hour % 24) as u8, hour, None);
+        }
+        assert!(war.divisions.len() > hoi4_mobile::parallel::MIN_PARALLEL_ITEMS, "must exceed the parallel threshold");
+        assert!(!war.battles.is_empty(), "the test must contain real fighting");
+        serde_json::to_string(&war).unwrap()
+    };
+    let (one, four, eight) = (run(1), run(4), run(8));
+    hoi4_mobile::parallel::set_thread_override(None);
+    assert!(one == four, "1 vs 4 threads differ");
+    assert!(one == eight, "1 vs 8 threads differ");
+}

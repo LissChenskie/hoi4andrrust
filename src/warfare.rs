@@ -2949,15 +2949,14 @@ impl Warfare {
         self.command
             .membership
             .retain(|id, _| self.divisions.get(id).is_some_and(|d| !d.destroyed));
-        let bonuses: BTreeMap<_, _> = self
-            .divisions
-            .keys()
-            .map(|&id| {
-                let mut b = self.command.bonuses(id);
-                b.add(self.hq_bonus(id), 1.0);
-                (id, (b, self.unit_ability_modifiers(id)))
-            })
-            .collect();
+        // Read-only per division, so it runs on several threads; the results are
+        // applied afterwards in division order.
+        let ids: Vec<u64> = self.divisions.keys().copied().collect();
+        let bonuses = hoi4_mobile::parallel::map(&ids, |&id| {
+            let mut b = self.command.bonuses(id);
+            b.add(self.hq_bonus(id), 1.0);
+            (id, (b, self.unit_ability_modifiers(id)))
+        });
         for (id, (command, ability)) in bonuses {
             let d = self.divisions.get_mut(&id).unwrap();
             d.command = command;
