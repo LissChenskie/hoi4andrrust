@@ -176,7 +176,7 @@ fn production_effect(
     });
     line.blocked_reason = blocked;
     line.remaining = (amount > 0.0).then_some(amount as u64);
-    line.efficiency = efficiency.min(rules.efficiency_cap.max(0.0));
+    line.set_efficiency(efficiency.min(rules.efficiency_cap.max(0.0)));
     if line.blocked_reason.is_none() {
         line.model = Some(kind.into());
         line.partial_ic = progress * definition.unwrap().cost;

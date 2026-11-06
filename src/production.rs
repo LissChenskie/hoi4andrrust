@@ -70,6 +70,14 @@ pub struct ProductionRules {
     pub efficiency_growth: f64,
     pub switch_retention: f64,
     pub max_factories_per_line: u32,
+    /// Efficiency a factory slot loses per day while the line asks for it but the
+    /// country has no free factory to put in it (EFFICIENCY_LOSS_PER_UNUSED_DAY, in points).
+    #[serde(default = "default_unused_slot_loss")]
+    pub unused_slot_loss: f64,
+}
+
+fn default_unused_slot_loss() -> f64 {
+    0.01
 }
 
 impl Default for ProductionRules {
@@ -88,6 +96,7 @@ impl Default for ProductionRules {
             efficiency_growth: 0.001,
             switch_retention: 0.50,
             max_factories_per_line: 150,
+            unused_slot_loss: 0.01,
         }
     }
 }
@@ -105,6 +114,11 @@ impl ProductionRules {
             (
                 "BASE_FACTORY_MAX_EFFICIENCY_FACTOR",
                 &mut r.efficiency_cap,
+                0.01,
+            ),
+            (
+                "EFFICIENCY_LOSS_PER_UNUSED_DAY",
+                &mut r.unused_slot_loss,
                 0.01,
             ),
         ] {
@@ -194,12 +208,54 @@ pub struct ProductionLine {
     /// Concrete imported equipment model; None retains the original prototype category.
     pub model: Option<String>,
     pub requested_factories: u32,
+    /// Average efficiency of the line's factory slots (what the player sees).
     pub efficiency: f64,
+    /// Efficiency of every factory slot, best first. Empty in saves from before
+    /// slots were tracked: it is then filled from `efficiency` on first use.
+    #[serde(default)]
+    pub slot_efficiency: Vec<f64>,
     /// Unspent industrial capacity towards the next whole equipment item.
     pub partial_ic: f64,
     pub total_produced: u64,
     pub last_day_units: u64,
     pub last_day_ic: f64,
+}
+
+impl ProductionLine {
+    /// Make the slot list match the requested factory count. New slots start at the
+    /// starting efficiency, they do not inherit the line's; when slots are removed
+    /// the least efficient go first (assumption: the original keeps the best).
+    pub(crate) fn ensure_slots(&mut self, rules: &ProductionRules) {
+        let want = self.requested_factories.min(rules.max_factories_per_line) as usize;
+        if self.slot_efficiency.is_empty() && want > 0 {
+            self.slot_efficiency = vec![self.efficiency; want];
+        } else if self.slot_efficiency.len() < want {
+            self.slot_efficiency.resize(want, rules.starting_efficiency);
+        } else if self.slot_efficiency.len() > want {
+            self.slot_efficiency.sort_by(|a, b| b.total_cmp(a));
+            self.slot_efficiency.truncate(want);
+        }
+        if want == 0 {
+            self.efficiency = rules.starting_efficiency;
+        } else {
+            self.refresh_average(want);
+        }
+    }
+    /// Set the efficiency of the whole line (every slot), e.g. for an imported
+    /// historical line. Writing `efficiency` alone no longer reaches the slots.
+    pub fn set_efficiency(&mut self, value: f64) {
+        self.efficiency = value;
+        for e in &mut self.slot_efficiency {
+            *e = value;
+        }
+    }
+    /// `efficiency` = mean of the first `count` slots (the ones with factories).
+    pub(crate) fn refresh_average(&mut self, count: usize) {
+        let count = count.min(self.slot_efficiency.len());
+        if count > 0 {
+            self.efficiency = self.slot_efficiency[..count].iter().sum::<f64>() / count as f64;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +332,10 @@ impl CountryProduction {
             model: None,
             requested_factories: requested.min(rules.max_factories_per_line),
             efficiency: rules.starting_efficiency,
+            slot_efficiency: vec![
+                rules.starting_efficiency;
+                requested.min(rules.max_factories_per_line) as usize
+            ],
             partial_ic: 0.0,
             total_produced: 0,
             last_day_units: 0,
@@ -307,6 +367,7 @@ impl CountryProduction {
         line.requested_factories = (i64::from(old) + i64::from(delta))
             .clamp(0, i64::from(rules.max_factories_per_line))
             as u32;
+        line.ensure_slots(rules);
         old != line.requested_factories
     }
     pub fn move_up(&mut self, id: u64) -> bool {
@@ -346,8 +407,14 @@ impl CountryProduction {
         line.blocked_reason = None;
         line.remaining = None;
         line.model = None;
+        line.ensure_slots(rules);
+        for e in &mut line.slot_efficiency {
+            *e = (*e * rules.switch_retention).clamp(rules.starting_efficiency, rules.efficiency_cap);
+        }
         line.efficiency = (line.efficiency * rules.switch_retention)
             .clamp(rules.starting_efficiency, rules.efficiency_cap);
+        let slots = line.slot_efficiency.len();
+        line.refresh_average(slots);
         line.partial_ic = 0.0;
         line.last_day_units = 0;
         line.last_day_ic = 0.0;
@@ -371,8 +438,14 @@ impl CountryProduction {
         line.blocked_reason = None;
         line.remaining = None;
         line.model = Some(model.into());
+        line.ensure_slots(rules);
+        for e in &mut line.slot_efficiency {
+            *e = (*e * rules.switch_retention).clamp(rules.starting_efficiency, rules.efficiency_cap);
+        }
         line.efficiency = (line.efficiency * rules.switch_retention)
             .clamp(rules.starting_efficiency, rules.efficiency_cap);
+        let slots = line.slot_efficiency.len();
+        line.refresh_average(slots);
         line.partial_ic = 0.0;
         line.last_day_units = 0;
         line.last_day_ic = 0.0;
@@ -442,15 +515,30 @@ impl CountryProduction {
         for (line, allocation) in self.lines.iter_mut().zip(allocations) {
             line.last_day_units = 0;
             line.last_day_ic = 0.0;
+            line.ensure_slots(rules);
+            // Slots the line asks for but has no factory for lose efficiency.
+            let active = line.blocked_reason.is_none() && line.remaining != Some(0);
+            if active && allocation.assigned < allocation.requested {
+                line.slot_efficiency.sort_by(|a, b| b.total_cmp(a));
+                for e in line.slot_efficiency.iter_mut().skip(allocation.assigned as usize) {
+                    // Idle slots lose what they had built up, but never fall below
+                    // the starting efficiency a fresh factory would have.
+                    let floor = rules.starting_efficiency.min(*e);
+                    *e = (*e - rules.unused_slot_loss).max(floor);
+                }
+            }
             if allocation.assigned == 0 || line.blocked_reason.is_some() {
                 continue;
             }
+            // Factories work the best slots.
+            line.slot_efficiency.sort_by(|a, b| b.total_cmp(a));
             let inputs = line
                 .model
                 .as_ref()
                 .and_then(|model| resource_costs.get(model));
             let mut available_factor_sum = 0.0;
-            for _ in 0..allocation.assigned {
+            let mut weighted_efficiency = 0.0;
+            for factory in 0..allocation.assigned as usize {
                 let mut maximum_missing = 0;
                 if let Some(inputs) = inputs {
                     for (resource, &needed) in inputs {
@@ -460,14 +548,16 @@ impl CountryProduction {
                         *remaining = remaining.saturating_sub(needed);
                     }
                 }
-                available_factor_sum += (1.0
-                    - f64::from(maximum_missing) * rules.resource_lack_penalty)
+                let factor = (1.0 - f64::from(maximum_missing) * rules.resource_lack_penalty)
                     .clamp(0.0, 1.0);
+                available_factor_sum += factor;
+                weighted_efficiency +=
+                    factor * line.slot_efficiency.get(factory).copied().unwrap_or(0.0).max(0.0);
             }
             let resource_factor = available_factor_sum / f64::from(allocation.assigned);
             self.last_day_resource_factors
                 .insert(line.id, resource_factor);
-            let ic = available_factor_sum * ic_per_factory * line.efficiency.max(0.0);
+            let ic = weighted_efficiency * ic_per_factory;
             if !ic.is_finite() || ic <= 0.0 {
                 continue;
             }
@@ -507,8 +597,11 @@ impl CountryProduction {
                 self.stockpile.entry(line.equipment).or_default()
             };
             *stock = stock.saturating_add(made);
-            line.efficiency = (line.efficiency + rules.efficiency_gain(line.efficiency))
-                .min(rules.efficiency_cap);
+            let assigned = allocation.assigned as usize;
+            for e in line.slot_efficiency.iter_mut().take(assigned) {
+                *e = (*e + rules.efficiency_gain(*e)).min(rules.efficiency_cap);
+            }
+            line.refresh_average(assigned);
         }
     }
 }
@@ -536,6 +629,104 @@ impl ProductionState {
 
 #[cfg(test)]
 mod tests {
+    fn mature_line(factories: u32, rules: &ProductionRules) -> (CountryProduction, u64) {
+        let mut p = CountryProduction::default();
+        let id = p.create(Equipment::InfantryKit, factories, rules);
+        let line = p.lines.iter_mut().find(|l| l.id == id).unwrap();
+        line.slot_efficiency = vec![0.5; factories as usize];
+        line.set_efficiency(0.5);
+        (p, id)
+    }
+
+    /// New factories do not inherit the efficiency of a mature line.
+    #[test]
+    fn added_factories_start_at_the_starting_efficiency_and_output_follows_each_slot() {
+        let rules = ProductionRules::default();
+        let (mut p, id) = mature_line(10, &rules);
+        assert!(p.change_requested(id, 10, &rules));
+        let line = &p.lines[0];
+        assert_eq!(line.slot_efficiency.len(), 20);
+        assert_eq!(line.slot_efficiency.iter().filter(|e| **e == 0.5).count(), 10);
+        assert_eq!(line.slot_efficiency.iter().filter(|e| **e == 0.1).count(), 10);
+        assert!((line.efficiency - 0.3).abs() < 1e-12);
+        p.tick(20, &rules);
+        let expected = rules.ic_per_factory() * (10.0 * 0.5 + 10.0 * 0.1);
+        assert!((p.lines[0].last_day_ic - expected).abs() < 1e-9, "{} vs {expected}", p.lines[0].last_day_ic);
+    }
+
+    #[test]
+    fn removing_factories_drops_the_least_efficient_slots() {
+        let rules = ProductionRules::default();
+        let (mut p, id) = mature_line(10, &rules);
+        p.change_requested(id, 5, &rules);
+        p.change_requested(id, -10, &rules);
+        let line = &p.lines[0];
+        assert_eq!(line.slot_efficiency, vec![0.5; 5]);
+        assert!((line.efficiency - 0.5).abs() < 1e-12);
+        p.change_requested(id, -5, &rules);
+        assert!(p.lines[0].slot_efficiency.is_empty());
+        assert!((p.lines[0].efficiency - rules.starting_efficiency).abs() < 1e-12);
+        // Growing again from nothing starts at the starting efficiency.
+        p.change_requested(id, 3, &rules);
+        assert_eq!(p.lines[0].slot_efficiency, vec![rules.starting_efficiency; 3]);
+    }
+
+    /// Slots the line asks for but cannot staff lose efficiency; staffed ones grow.
+    #[test]
+    fn unstaffed_slots_lose_efficiency_each_day() {
+        let rules = ProductionRules::default();
+        let (mut p, _) = mature_line(10, &rules);
+        p.tick(4, &rules);
+        let line = &p.lines[0];
+        let (staffed, idle) = line.slot_efficiency.split_at(4);
+        assert!(staffed.iter().all(|e| *e > 0.5 - 1e-12), "{staffed:?}");
+        assert!(idle.iter().all(|e| (*e - (0.5 - rules.unused_slot_loss)).abs() < 1e-12), "{idle:?}");
+        // A finished or blocked line is not "short of factories".
+        let (mut p, _) = mature_line(10, &rules);
+        p.lines[0].remaining = Some(0);
+        p.tick(0, &rules);
+        assert_eq!(p.lines[0].slot_efficiency, vec![0.5; 10]);
+    }
+
+    /// Assumption (not verified against the original): idle slots do not drop below
+    /// the efficiency a fresh factory starts with.
+    #[test]
+    fn idle_slots_never_fall_below_the_starting_efficiency() {
+        let rules = ProductionRules::default();
+        let mut p = CountryProduction::default();
+        p.create(Equipment::InfantryKit, 3, &rules);
+        for _ in 0..30 {
+            p.tick(1, &rules);
+        }
+        let idle = &p.lines[0].slot_efficiency[1..];
+        assert!(idle.iter().all(|e| (*e - rules.starting_efficiency).abs() < 1e-12), "{idle:?}");
+        assert!(p.lines[0].slot_efficiency[0] > rules.starting_efficiency);
+    }
+
+    /// Saves from before slots were tracked fill them from the line efficiency.
+    #[test]
+    fn legacy_lines_without_slots_keep_their_efficiency() {
+        let rules = ProductionRules::default();
+        let mut p = CountryProduction::default();
+        p.create(Equipment::InfantryKit, 6, &rules);
+        let mut json = serde_json::to_value(&p).unwrap();
+        let line = json["lines"][0].as_object_mut().unwrap();
+        line.remove("slot_efficiency");
+        line.insert("efficiency".into(), serde_json::json!(0.4));
+        let mut old: CountryProduction = serde_json::from_value(json).unwrap();
+        assert!(old.lines[0].slot_efficiency.is_empty());
+        old.tick(6, &rules);
+        assert_eq!(old.lines[0].slot_efficiency.len(), 6);
+        assert!(old.lines[0].slot_efficiency.iter().all(|e| *e >= 0.4));
+    }
+
+    #[test]
+    fn unused_slot_loss_comes_from_the_real_defines() {
+        let mut d = real_1_15_defines();
+        d.insert("NDefines.NProduction.EFFICIENCY_LOSS_PER_UNUSED_DAY".into(), 1.0);
+        assert!((ProductionRules::from_defines(&d).unused_slot_loss - 0.01).abs() < 1e-12);
+    }
+
     /// The shipped 1.15.4 values of NDefines.NProduction.
     fn real_1_15_defines() -> BTreeMap<String, f64> {
         [
@@ -806,7 +997,7 @@ mod historical_line_regressions {
         c.lines[0].blocked_reason = Some("unresolved variant".into());
         c.create_model("rifle_1", Equipment::InfantryKit, 5, &rules);
         c.lines[1].remaining = Some(3);
-        c.lines[1].efficiency = 0.5;
+        c.lines[1].set_efficiency(0.5);
         c.tick_with_models(5, &rules, &BTreeMap::from([("rifle_1".into(), 1.0)]));
         assert_eq!(c.model_stockpile["rifle_1"], 3);
         assert!(c.stockpile.is_empty());
