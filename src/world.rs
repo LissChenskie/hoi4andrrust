@@ -64,6 +64,33 @@ impl PartialEq for StateControlCache {
     }
 }
 
+/// Thread-safe holder of the derived control index, so a shared `&World` can be
+/// read from several threads. A poisoned lock (a panic elsewhere) is not an
+/// error here: the cache is rebuilt data and always safe to reuse or replace.
+#[derive(Debug, Default)]
+pub struct ControlCache(std::sync::RwLock<StateControlCache>);
+impl ControlCache {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, StateControlCache> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, StateControlCache> {
+        self.0.write().unwrap_or_else(|e| e.into_inner())
+    }
+    fn get_mut(&mut self) -> &mut StateControlCache {
+        self.0.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+}
+impl Clone for ControlCache {
+    fn clone(&self) -> Self {
+        Self(std::sync::RwLock::new(self.read().clone()))
+    }
+}
+impl PartialEq for ControlCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct World {
     pub countries: BTreeMap<String, Country>,
@@ -79,7 +106,7 @@ pub struct World {
     pub geography: crate::map_graph::MapGraph,
     pub control_revision: u64,
     #[serde(skip)]
-    pub state_control_cache: std::cell::RefCell<StateControlCache>,
+    pub state_control_cache: ControlCache,
 }
 
 impl World {
@@ -179,7 +206,7 @@ impl World {
     pub fn country_economy(&self, country_tag: &str) -> Option<CountryEconomy> {
         self.countries.get(country_tag)?;
         self.ensure_control_cache();
-        let cache = self.state_control_cache.borrow();
+        let cache = self.state_control_cache.read();
         let indexed = cache
             .by_controller
             .get(country_tag)
@@ -219,7 +246,7 @@ impl World {
     /// set changed. O(states) once per control change, not once per query.
     fn ensure_control_cache(&self) {
         let stale = {
-            let cache = self.state_control_cache.borrow();
+            let cache = self.state_control_cache.read();
             cache.revision != Some(self.control_revision) || cache.state_count != self.states.len()
         };
         if !stale {
@@ -244,7 +271,7 @@ impl World {
             }
             controllers.insert(s.id, representative);
         }
-        *self.state_control_cache.borrow_mut() = StateControlCache {
+        *self.state_control_cache.write() = StateControlCache {
             revision: Some(self.control_revision),
             state_count: self.states.len(),
             controllers,
@@ -260,7 +287,7 @@ impl World {
         self.ensure_control_cache();
         let representative = self
             .state_control_cache
-            .borrow()
+            .read()
             .controllers
             .get(&state_id)
             .copied()

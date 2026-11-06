@@ -635,6 +635,14 @@ impl GameSession {
 
 #[cfg(test)]
 mod tests {
+    /// A shared `&GameSession` must be readable from several threads; this fails to
+    /// compile if a non-thread-safe type (Rc, RefCell, ...) sneaks back into the state.
+    #[test]
+    fn game_session_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<GameSession>();
+    }
+
     use super::*;
     #[test]
     fn campaign_combat_is_hourly_and_replays_independently_of_frame_partition() {
