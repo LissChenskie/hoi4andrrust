@@ -146,6 +146,8 @@ struct RawEquipment {
     resources: Option<BTreeMap<String, u32>>,
     modules: BTreeMap<String, String>,
     requires_modules: bool,
+    parent: Option<String>,
+    family: Option<String>,
     source: String,
 }
 #[derive(Debug, Clone, Default)]
@@ -608,6 +610,8 @@ pub fn load(root: &Path) -> MilitaryCatalogue {
                             RawEquipment {
                                 id: node.key.clone(),
                                 archetype: atom(b, "archetype").map(str::to_owned),
+                                parent: atom(b, "parent").map(str::to_owned),
+                                family: atom(b, "family").map(str::to_owned),
                                 is_archetype: yes(b, "is_archetype", false),
                                 active: atom(b, "active").map(|v| v == "yes"),
                                 buildable: yes(b, "is_buildable", true),
@@ -649,6 +653,19 @@ pub fn load(root: &Path) -> MilitaryCatalogue {
         }
     }
     db.equipment = resolved;
+    db.equipment_relations = raw
+        .iter()
+        .filter(|(id, r)| db.equipment.contains_key(*id) && (r.parent.is_some() || r.family.is_some()))
+        .map(|(id, r)| {
+            (
+                id.clone(),
+                crate::military_model::EquipmentLinks {
+                    parent: r.parent.clone(),
+                    family: r.family.clone(),
+                },
+            )
+        })
+        .collect();
     db.naval_designer = crate::naval_designer::import_from_layers(root);
     db.diagnostics
         .extend(db.naval_designer.diagnostics.iter().cloned());
@@ -981,6 +998,8 @@ mod tests {
                     resources: None,
                     modules: BTreeMap::new(),
                     requires_modules: false,
+                    parent: None,
+                    family: None,
                     source: "t".into(),
                 },
             ),
@@ -997,6 +1016,8 @@ mod tests {
                     resources: None,
                     modules: BTreeMap::new(),
                     requires_modules: false,
+                    parent: None,
+                    family: None,
                     source: "t".into(),
                 },
             ),

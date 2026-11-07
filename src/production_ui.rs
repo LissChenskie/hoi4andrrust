@@ -881,7 +881,11 @@ pub fn draw(
                         .catalogue
                         .equipment_available(&model, &army.modifiers)
                 });
-                if permitted && country.switch_model(id, &model, equipment, rules) {
+                if permitted
+                    && country.switch_model_with(id, &model, equipment, rules, |a, b| {
+                        crate::production::model_retention(rules, &military.catalogue, a, b)
+                    })
+                {
                     view.notice = format!("Линия переведена на {model}");
                 } else {
                     view.notice = "Недоступная модель или линия".into();
@@ -910,7 +914,9 @@ pub fn draw(
             }
             Action::Switch(id, equipment) => {
                 let changed = if let Some(model) = default_model(military, tag, equipment) {
-                    country.switch_model(id, &model, equipment, rules)
+                    country.switch_model_with(id, &model, equipment, rules, |a, b| {
+                        crate::production::model_retention(rules, &military.catalogue, a, b)
+                    })
                 } else if military.catalogue.equipment.is_empty() {
                     country.switch_equipment(id, equipment, rules)
                 } else {

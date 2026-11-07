@@ -87,6 +87,13 @@ impl TerrainAdjustment {
     }
 }
 
+/// Relations of one equipment definition other than its archetype.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EquipmentLinks {
+    pub parent: Option<String>,
+    pub family: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EquipmentDefinition {
     pub id: String,
@@ -223,6 +230,10 @@ pub struct MilitaryCatalogue {
     /// Imported per-factory material demand for each concrete equipment model.
     #[serde(default)]
     pub equipment_resources: BTreeMap<String, BTreeMap<String, u32>>,
+    /// `parent` / `family` of equipment definitions that have them (production
+    /// efficiency carries over between related equipment).
+    #[serde(default)]
+    pub equipment_relations: BTreeMap<String, EquipmentLinks>,
     pub technologies: BTreeMap<String, TechnologyEffects>,
     pub terrains: BTreeMap<String, TerrainDefinition>,
     pub weather: BTreeMap<String, StatBlock>,

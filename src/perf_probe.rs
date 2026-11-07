@@ -433,3 +433,31 @@ fn war_results_do_not_depend_on_thread_count() {
     assert!(one == four, "1 vs 4 threads differ");
     assert!(one == eight, "1 vs 8 threads differ");
 }
+
+/// Real equipment relations and the retention they give. Needs HOI4_DATA.
+#[test]
+#[ignore]
+fn real_equipment_relations_and_retention() {
+    let root = std::env::var("HOI4_DATA").expect("set HOI4_DATA");
+    let db = crate::military_data::load(std::path::Path::new(&root));
+    let rules = crate::production::ProductionRules::default();
+    println!(
+        "{} equipment definitions, {} with parent/family, {} with a family",
+        db.equipment.len(),
+        db.equipment_relations.len(),
+        db.equipment_relations.values().filter(|l| l.family.is_some()).count()
+    );
+    for (a, b) in [
+        ("infantry_equipment_0", "infantry_equipment_1"),
+        ("infantry_equipment_1", "infantry_equipment_2"),
+        ("infantry_equipment_0", "infantry_equipment_2"),
+        ("infantry_equipment_1", "artillery_equipment_1"),
+        ("heavy_tank_equipment_1", "heavy_tank_equipment_2"),
+        ("heavy_tank_equipment_2", "heavy_tank_equipment_3"),
+    ] {
+        println!(
+            "   {a} -> {b}: {:?}",
+            crate::production::model_retention(&rules, &db, a, b)
+        );
+    }
+}

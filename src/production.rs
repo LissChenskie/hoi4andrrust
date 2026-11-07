@@ -74,6 +74,29 @@ pub struct ProductionRules {
     /// country has no free factory to put in it (EFFICIENCY_LOSS_PER_UNUSED_DAY, in points).
     #[serde(default = "default_unused_slot_loss")]
     pub unused_slot_loss: f64,
+    /// Share of a slot's efficiency kept when the line is switched to equipment
+    /// of the given relation (defines BASE_FACTORY_EFFICIENCY_*_CHANGE_FACTOR).
+    #[serde(default = "default_retention_variant")]
+    pub retention_variant: f64,
+    #[serde(default = "default_retention_parent")]
+    pub retention_parent: f64,
+    #[serde(default = "default_retention_family")]
+    pub retention_family: f64,
+    #[serde(default = "default_retention_archetype")]
+    pub retention_archetype: f64,
+}
+
+fn default_retention_variant() -> f64 {
+    0.9
+}
+fn default_retention_parent() -> f64 {
+    0.3
+}
+fn default_retention_family() -> f64 {
+    0.7
+}
+fn default_retention_archetype() -> f64 {
+    0.2
 }
 
 fn default_unused_slot_loss() -> f64 {
@@ -97,6 +120,10 @@ impl Default for ProductionRules {
             switch_retention: 0.50,
             max_factories_per_line: 150,
             unused_slot_loss: 0.01,
+            retention_variant: 0.9,
+            retention_parent: 0.3,
+            retention_family: 0.7,
+            retention_archetype: 0.2,
         }
     }
 }
@@ -119,6 +146,26 @@ impl ProductionRules {
             (
                 "EFFICIENCY_LOSS_PER_UNUSED_DAY",
                 &mut r.unused_slot_loss,
+                0.01,
+            ),
+            (
+                "BASE_FACTORY_EFFICIENCY_VARIANT_CHANGE_FACTOR",
+                &mut r.retention_variant,
+                0.01,
+            ),
+            (
+                "BASE_FACTORY_EFFICIENCY_PARENT_CHANGE_FACTOR",
+                &mut r.retention_parent,
+                0.01,
+            ),
+            (
+                "BASE_FACTORY_EFFICIENCY_FAMILY_CHANGE_FACTOR",
+                &mut r.retention_family,
+                0.01,
+            ),
+            (
+                "BASE_FACTORY_EFFICIENCY_ARCHETYPE_CHANGE_FACTOR",
+                &mut r.retention_archetype,
                 0.01,
             ),
         ] {
@@ -219,6 +266,38 @@ pub struct ProductionLine {
     pub total_produced: u64,
     pub last_day_units: u64,
     pub last_day_ic: f64,
+}
+
+/// Share of efficiency a line keeps when switched from `from` to `to`, from how the two
+/// equipment definitions are related: the best of same family, parent/child and same
+/// archetype; 0 for known but unrelated equipment. `None` when either is not in the
+/// catalogue. Not covered: designed variants (VARIANT_CHANGE_FACTOR), which the
+/// catalogue does not link to their base.
+pub fn model_retention(
+    rules: &ProductionRules,
+    catalogue: &crate::military_model::MilitaryCatalogue,
+    from: &str,
+    to: &str,
+) -> Option<f64> {
+    let (a, b) = (catalogue.equipment.get(from)?, catalogue.equipment.get(to)?);
+    let (la, lb) = (
+        catalogue.equipment_relations.get(from),
+        catalogue.equipment_relations.get(to),
+    );
+    let mut keep = 0.0f64;
+    if a.archetype == b.archetype {
+        keep = keep.max(rules.retention_archetype);
+    }
+    let family = la.and_then(|l| l.family.as_deref());
+    if family.is_some() && family == lb.and_then(|l| l.family.as_deref()) {
+        keep = keep.max(rules.retention_family);
+    }
+    if la.and_then(|l| l.parent.as_deref()) == Some(to)
+        || lb.and_then(|l| l.parent.as_deref()) == Some(from)
+    {
+        keep = keep.max(rules.retention_parent);
+    }
+    Some(keep)
 }
 
 impl ProductionLine {
@@ -427,12 +506,30 @@ impl CountryProduction {
         equipment: Equipment,
         rules: &ProductionRules,
     ) -> bool {
+        self.switch_model_with(id, model, equipment, rules, |_, _| None)
+    }
+    /// Like `switch_model`, but `relation(old_model, new_model)` may return the share of
+    /// efficiency to keep for that pair (see `model_retention`); `None` means
+    /// unknown and the general `switch_retention` applies.
+    pub fn switch_model_with(
+        &mut self,
+        id: u64,
+        model: &str,
+        equipment: Equipment,
+        rules: &ProductionRules,
+        relation: impl Fn(&str, &str) -> Option<f64>,
+    ) -> bool {
         let Some(line) = self.lines.iter_mut().find(|line| line.id == id) else {
             return false;
         };
         if line.model.as_deref() == Some(model) {
             return false;
         }
+        let retention = line
+            .model
+            .as_deref()
+            .and_then(|old| relation(old, model))
+            .unwrap_or(rules.switch_retention);
         line.equipment = equipment;
         line.starting = None;
         line.blocked_reason = None;
@@ -440,9 +537,9 @@ impl CountryProduction {
         line.model = Some(model.into());
         line.ensure_slots(rules);
         for e in &mut line.slot_efficiency {
-            *e = (*e * rules.switch_retention).clamp(rules.starting_efficiency, rules.efficiency_cap);
+            *e = (*e * retention).clamp(rules.starting_efficiency, rules.efficiency_cap);
         }
-        line.efficiency = (line.efficiency * rules.switch_retention)
+        line.efficiency = (line.efficiency * retention)
             .clamp(rules.starting_efficiency, rules.efficiency_cap);
         let slots = line.slot_efficiency.len();
         line.refresh_average(slots);
@@ -629,6 +726,81 @@ impl ProductionState {
 
 #[cfg(test)]
 mod tests {
+    fn related_equipment() -> crate::military_model::MilitaryCatalogue {
+        let root = std::env::temp_dir().join(format!(
+            "hoi4-production-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let dir = root.join("common/units/equipment");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("test.txt"),
+            "equipments={ inf={is_archetype=yes active=yes build_cost_ic=1} \
+             inf_0={archetype=inf year=1918} inf_1={archetype=inf year=1936 parent=inf_0} \
+             inf_2={archetype=inf year=1939 parent=inf_1} \
+             tank={is_archetype=yes active=yes build_cost_ic=5} \
+             tank_a={archetype=tank year=1936 family=heavy} tank_b={archetype=tank year=1939 family=heavy} \
+             tank_c={archetype=tank year=1939} \
+             gun={is_archetype=yes active=yes build_cost_ic=2} gun_1={archetype=gun year=1936} }",
+        )
+        .unwrap();
+        let db = crate::military_data::load(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        db
+    }
+
+    /// Retention between equipment follows how the definitions are related.
+    #[test]
+    fn efficiency_kept_when_switching_follows_equipment_relations() {
+        let (rules, db) = (ProductionRules::default(), related_equipment());
+        let keep = |a: &str, b: &str| model_retention(&rules, &db, a, b);
+        assert_eq!(keep("inf_2", "inf_1"), Some(0.3), "parent and child");
+        assert_eq!(keep("inf_1", "inf_2"), Some(0.3), "symmetric");
+        assert_eq!(keep("inf_2", "inf_0"), Some(0.2), "same archetype only");
+        assert_eq!(keep("tank_a", "tank_b"), Some(0.7), "same family beats archetype");
+        assert_eq!(keep("tank_a", "tank_c"), Some(0.2));
+        assert_eq!(keep("inf_1", "gun_1"), Some(0.0), "unrelated equipment keeps nothing");
+        assert_eq!(keep("inf_1", "not_in_catalogue"), None);
+        assert_eq!(db.equipment_relations["inf_1"].parent.as_deref(), Some("inf_0"));
+        assert_eq!(db.equipment_relations["tank_b"].family.as_deref(), Some("heavy"));
+        assert!(!db.equipment_relations.contains_key("tank_c"));
+    }
+
+    #[test]
+    fn switching_a_line_uses_the_relation_and_falls_back_when_unknown() {
+        let (rules, db) = (ProductionRules::default(), related_equipment());
+        let switch = |to: &str| {
+            let mut p = CountryProduction::default();
+            let id = p.create_model("inf_1", Equipment::InfantryKit, 4, &rules);
+            p.lines[0].set_efficiency(0.5);
+            assert!(p.switch_model_with(id, to, Equipment::InfantryKit, &rules, |a, b| {
+                model_retention(&rules, &db, a, b)
+            }));
+            p.lines[0].slot_efficiency.clone()
+        };
+        assert_eq!(switch("inf_2"), vec![0.5 * 0.3; 4]);
+        assert_eq!(switch("gun_1"), vec![rules.starting_efficiency; 4], "unrelated resets to the start");
+        assert_eq!(switch("unknown_model"), vec![0.5 * rules.switch_retention; 4]);
+    }
+
+    #[test]
+    fn retention_factors_come_from_the_real_defines() {
+        let mut d = real_1_15_defines();
+        for (key, value) in [("VARIANT", 90.0), ("PARENT", 30.0), ("FAMILY", 70.0), ("ARCHETYPE", 20.0)] {
+            d.insert(format!("NDefines.NProduction.BASE_FACTORY_EFFICIENCY_{key}_CHANGE_FACTOR"), value);
+        }
+        let r = ProductionRules::from_defines(&d);
+        for (got, want) in [
+            (r.retention_variant, 0.9),
+            (r.retention_parent, 0.3),
+            (r.retention_family, 0.7),
+            (r.retention_archetype, 0.2),
+        ] {
+            assert!((got - want).abs() < 1e-12, "{got} vs {want}");
+        }
+    }
+
     fn mature_line(factories: u32, rules: &ProductionRules) -> (CountryProduction, u64) {
         let mut p = CountryProduction::default();
         let id = p.create(Equipment::InfantryKit, factories, rules);
