@@ -149,6 +149,19 @@ impl GameState {
         ticks
     }
 
+    /// Give back whole hours that `accumulate_hours` handed out but that the frame
+    /// had no time left to simulate. They stay in the queue in order, so no hour is
+    /// lost or run twice. Cannot exceed the backlog cap: the hours were already
+    /// inside it when they were taken out.
+    pub fn return_hours(&mut self, hours: u32) {
+        self.accumulator = (self.accumulator + f64::from(hours)).min(Self::MAX_BACKLOG_HOURS);
+    }
+
+    /// Hours that are scheduled but not simulated yet (including the fraction).
+    pub fn backlog_hours(&self) -> f64 {
+        self.accumulator
+    }
+
     /// Returns the completed day at midnight. Daily systems use THAT day's
     /// date for research penalties, including across month/year boundaries.
     pub fn advance_one_hour(&mut self) -> Option<GameDate> {

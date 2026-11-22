@@ -39,6 +39,11 @@ pub struct GameSession {
     pub military: crate::warfare::Warfare,
     #[serde(default)]
     pub peace: crate::peace::PeaceSystem,
+    /// Template-table revision each country's research context was last built from
+    /// (`None` = the country had no army). Derived data: not saved, so a loaded game
+    /// rebuilds every context once.
+    #[serde(skip)]
+    pub(crate) research_ctx_templates: BTreeMap<String, Option<u64>>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -71,6 +76,7 @@ impl GameSession {
             research: ResearchWorld::default(),
             military: crate::warfare::Warfare::default(),
             peace: crate::peace::PeaceSystem::default(),
+            research_ctx_templates: BTreeMap::new(),
             campaign: Default::default(),
         }
     }
@@ -235,36 +241,77 @@ impl GameSession {
             );
         }
         self.research = research;
+        self.research_ctx_templates.clear();
         self.military.refresh_modifiers(&self.research);
         self.refresh_research_building_slots();
         Ok(())
     }
 
+    /// Keep each country's research context in step with the army and the war list.
+    ///
+    /// Runs every frame, also while paused (a template edited on pause must show up
+    /// at once), so the unchanged case has to be nearly free: the template units are
+    /// rebuilt only when the country's `TemplateMap` revision moved, and the war
+    /// check is one pass over the wars instead of one per country.
     pub fn refresh_research_contexts(&mut self) {
+        let at_war: std::collections::HashSet<&str> = self
+            .military
+            .wars
+            .iter()
+            .flat_map(|(a, b)| [a.as_str(), b.as_str()])
+            .collect();
+        let date = self.clock.date;
         for (tag, c) in &mut self.research.countries {
-            let war = self.military.wars.iter().any(|(a, b)| a == tag || b == tag);
-            let units = self.military.countries.get(tag).map(|army| {
-                army.templates
-                    .values()
-                    .flat_map(|t| {
-                        t.line
-                            .iter()
-                            .map(|s| s.unit.clone())
-                            .chain(t.support.iter().map(|s| s.unit.clone()))
-                    })
-                    .collect()
-            });
-            if c.context.template_units != units {
-                c.context.template_units = units;
-                c.revision += 1;
+            let war = at_war.contains(tag.as_str());
+            let revision = self
+                .military
+                .countries
+                .get(tag)
+                .map(|army| army.templates.revision());
+            // The second condition guards against a context that was replaced
+            // from outside (a restored snapshot) while the revision stayed put.
+            let templates_current = self.research_ctx_templates.get(tag) == Some(&revision)
+                && c.context.template_units.is_some() == revision.is_some();
+            if !templates_current {
+                let units = self.military.countries.get(tag).map(|army| {
+                    army.templates
+                        .values()
+                        .flat_map(|t| {
+                            t.line
+                                .iter()
+                                .map(|s| s.unit.clone())
+                                .chain(t.support.iter().map(|s| s.unit.clone()))
+                        })
+                        .collect()
+                });
+                if c.context.template_units != units {
+                    c.context.template_units = units;
+                    c.revision += 1;
+                }
+                self.research_ctx_templates.insert(tag.clone(), revision);
             }
-            if c.context.date != Some(self.clock.date) || c.context.at_war != Some(war) {
-                c.context.date = Some(self.clock.date);
+            if c.context.date != Some(date) || c.context.at_war != Some(war) {
+                c.context.date = Some(date);
                 c.context.at_war = Some(war);
                 c.revision += 1;
             }
         }
     }
+
+    /// Upper bound on the CPU time one frame spends simulating (`HOI4_SIM_BUDGET_MS`
+    /// overrides it). Hours that do not fit stay queued in the clock.
+    pub fn sim_budget() -> std::time::Duration {
+        static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+        *BUDGET.get_or_init(|| {
+            let ms = std::env::var("HOI4_SIM_BUDGET_MS")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(8.0);
+            std::time::Duration::from_secs_f64(ms / 1000.0)
+        })
+    }
+
     pub fn advance_frame(
         &mut self,
         delta_seconds: f32,
@@ -273,15 +320,56 @@ impl GameSession {
         catalogue: &ResearchCatalogue,
         research: &ResearchRules,
     ) -> SimulationAdvance {
-        self.refresh_research_contexts();
+        self.advance_frame_budgeted(
+            delta_seconds,
+            Self::sim_budget(),
+            buildings,
+            production,
+            catalogue,
+            research,
+        )
+    }
+
+    /// Simulate the hours that became due, but stop starting new hours once `budget`
+    /// is spent. The first due hour always runs, so the game cannot starve. Unrun
+    /// hours go back to the clock's queue; hours are always consumed in order and
+    /// each one exactly once, so the outcome does not depend on how frames split them.
+    /// A single hour (or midnight) is indivisible: it is never interrupted.
+    pub fn advance_frame_budgeted(
+        &mut self,
+        delta_seconds: f32,
+        budget: std::time::Duration,
+        buildings: &BuildingRules,
+        production: &ProductionRules,
+        catalogue: &ResearchCatalogue,
+        research: &ResearchRules,
+    ) -> SimulationAdvance {
         let hours = self.clock.accumulate_hours(delta_seconds);
-        let mut result = SimulationAdvance { hours, days: 0 };
-        for _ in 0..hours {
-            if self.advance_one_hour(buildings, production, catalogue, research) {
-                result.days += 1;
-            }
+        if hours == 0 {
+            // Paused or nothing due: context upkeep is still needed because
+            // templates can be edited while the clock is stopped.
+            let _p = crate::frame_profiler::phase("sim.contexts");
+            self.refresh_research_contexts();
+            return SimulationAdvance::default();
         }
-        result
+        {
+            let _p = crate::frame_profiler::phase("sim.contexts");
+            self.refresh_research_contexts();
+        }
+        let start = std::time::Instant::now();
+        let mut done = 0;
+        let mut days = 0;
+        while done < hours {
+            if done > 0 && start.elapsed() >= budget {
+                break;
+            }
+            if self.advance_one_hour(buildings, production, catalogue, research) {
+                days += 1;
+            }
+            done += 1;
+        }
+        self.clock.return_hours(hours - done);
+        SimulationAdvance { hours: done, days }
     }
 
     pub fn initialize_military(&mut self, root: &Path) {
@@ -393,6 +481,7 @@ impl GameSession {
         catalogue: &ResearchCatalogue,
         research: &ResearchRules,
     ) -> bool {
+        let phase = crate::frame_profiler::phase("sim.hour.logistics_prep");
         construction::initialize_builders(&self.world, &mut self.construction_queues);
         // Persisted troop voyages reserve physical convoys before supply
         // and trade receive their shared pool allocations.
@@ -411,9 +500,13 @@ impl GameSession {
         let mut logistics = std::mem::take(&mut self.military.logistics);
         logistics.prepare_reinforcements(&self.military, &self.production);
         self.military.logistics = logistics;
+        drop(phase);
         let control_revision = self.world.control_revision;
         let completed_day = self.clock.advance_one_hour();
+        let phase = crate::frame_profiler::phase("sim.hour.campaign");
         self.tick_campaign(catalogue, research);
+        drop(phase);
+        let phase = crate::frame_profiler::phase("sim.hour.warfare");
         self.military
             .air
             .replenish(&mut self.production, &self.world);
@@ -424,12 +517,16 @@ impl GameSession {
             self.clock.elapsed_hours,
             self.player_country.as_deref(),
         );
+        drop(phase);
         // Sea operations are hourly, not tied to the midnight production tick.
         // Temporarily extract the naval state to avoid borrowing warfare twice.
+        let phase = crate::frame_profiler::phase("sim.hour.naval");
         let mut naval = std::mem::take(&mut self.military.naval);
         naval.tick_naval_combat(&self.world, &mut self.military, self.clock.elapsed_hours);
         naval.tick_voyages(&mut self.military, &mut self.world);
         self.military.naval = naval;
+        drop(phase);
+        let phase = crate::frame_profiler::phase("sim.hour.peace_hooks");
         self.peace.tick(
             &mut self.world,
             &mut self.military,
@@ -440,6 +537,7 @@ impl GameSession {
         if self.world.control_revision != control_revision {
             self.refresh_research_building_slots();
         }
+        drop(phase);
         let Some(completed_day) = completed_day else {
             return false;
         };
@@ -450,12 +548,15 @@ impl GameSession {
             .filter(|t| !self.campaign.inactive.contains(*t))
             .cloned()
             .collect();
+        let phase = crate::frame_profiler::phase("sim.day.politics_focus");
         self.research.refresh_sharing(catalogue);
         // National focus progress advances once per completed game day, not
         // once per frame or once for every country's research tick.
         self.tick_dynamic_modifiers(catalogue, research);
         self.tick_politics(catalogue);
         self.tick_focuses(catalogue, research);
+        drop(phase);
+        let phase = crate::frame_profiler::phase("sim.day.research");
         let weekly_ai = self.research.day_index % 7 == 0;
         let mut ai_tags = Vec::new();
         for tag in &tags {
@@ -472,10 +573,14 @@ impl GameSession {
         self.research
             .ai_choose_many(&ai_tags, catalogue, research, self.clock.date);
         self.research.day_index += 1;
+        drop(phase);
+        let phase = crate::frame_profiler::phase("sim.day.modifiers");
         self.refresh_research_contexts();
         self.refresh_research_building_slots();
         self.military.refresh_modifiers(&self.research);
         self.military.tick_mobilization_day();
+        drop(phase);
+        let phase = crate::frame_profiler::phase("sim.day.trade");
         // Every country's production sees factories present at day start.
         // Newly completed MIL participates only in the next daily production.
         let costs = self
@@ -527,6 +632,8 @@ impl GameSession {
                 self.military.logistics.network_key = None;
             }
         }
+        drop(phase);
+        let phase = crate::frame_profiler::phase("sim.day.logistics_oil");
         // The naval supply network uses the convoys not reserved for commerce.
         for tag in &tags {
             let committed = self
@@ -557,6 +664,8 @@ impl GameSession {
                 Some(f64::from(delivered_oil))
             };
         }
+        drop(phase);
+        let phase = crate::frame_profiler::phase("sim.day.production");
         for tag in &tags {
             self.construction
                 .entry(tag.clone())
@@ -601,13 +710,15 @@ impl GameSession {
         navy.replenish_carriers(&self.world, &self.military, &mut self.production);
         self.military.naval = navy;
         self.military.replenish(&mut self.production);
+        drop(phase);
+        let phase = crate::frame_profiler::phase("sim.day.construction");
         for tag in &tags {
             let effective = buildings.for_research(self.research.country(tag), catalogue);
             let modifiers = ConstructionModifiers::from_research(self.research.country(tag));
-            let goods_factor = self
-                .research
-                .country(tag)
-                .map_or(0.0, |c| c.modifier("consumer_goods_factor")) as f32;
+            let goods_factor =
+                self.research
+                    .country(tag)
+                    .map_or(0.0, |c| c.modifier("consumer_goods_factor")) as f32;
             let country = self.construction.entry(tag.clone()).or_default();
             country.policy.consumer_goods_factor = goods_factor;
             let removed = construction::advance_day_by_order(
@@ -669,9 +780,23 @@ mod tests {
             ProductionRules::default(),
             ResearchRules::default(),
         );
-        a.advance_frame(1.0, &br, &pr, &cat, &rr);
+        a.advance_frame_budgeted(
+            1.0,
+            std::time::Duration::from_secs(3600),
+            &br,
+            &pr,
+            &cat,
+            &rr,
+        );
         for _ in 0..4 {
-            b.advance_frame(0.25, &br, &pr, &cat, &rr);
+            b.advance_frame_budgeted(
+                0.25,
+                std::time::Duration::from_secs(3600),
+                &br,
+                &pr,
+                &cat,
+                &rr,
+            );
         }
         assert_eq!(a.military.simulated_hours, 24);
         assert_eq!(a.military.rng.state, b.military.rng.state);
@@ -956,9 +1081,23 @@ mod tests {
         let production = ProductionRules::default();
         let cat = ResearchCatalogue::default();
         let rules = ResearchRules::default();
-        a.advance_frame(0.5, &buildings, &production, &cat, &rules);
+        a.advance_frame_budgeted(
+            0.5,
+            std::time::Duration::from_secs(3600),
+            &buildings,
+            &production,
+            &cat,
+            &rules,
+        );
         for _ in 0..5 {
-            b.advance_frame(0.1, &buildings, &production, &cat, &rules);
+            b.advance_frame_budgeted(
+                0.1,
+                std::time::Duration::from_secs(3600),
+                &buildings,
+                &production,
+                &cat,
+                &rules,
+            );
         }
         assert_eq!(a.clock.date, b.clock.date);
         assert_eq!(a.clock.hour, b.clock.hour);
@@ -1047,3 +1186,7 @@ mod research_integration_tests {
 #[cfg(test)]
 #[path = "economy_military_tests.rs"]
 mod economy_military_tests;
+
+#[cfg(test)]
+#[path = "session_budget_tests.rs"]
+mod session_budget_tests;
