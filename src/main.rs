@@ -3,6 +3,7 @@ mod army_command_ui;
 mod army_controls;
 mod army_hierarchy_ui;
 mod army_projection;
+mod capitals;
 mod army_touch;
 mod army_ui;
 mod campaign_ui;
@@ -2529,14 +2530,12 @@ fn draw_map_viewer(
             // Keep markers visible, but cap actual city-name labels per frame.
             const MAX_CITY_LABELS_PER_FRAME: usize = 72;
             let mut city_labels_drawn = 0usize;
+            let capital_set =
+                capitals::capital_provinces(military.logistics.countries.values().map(|c| c.capital));
             for marker_index in map.city_grid.visible(source_rect) {
                 let city = &map.city_markers[marker_index];
-                let capital = military
-                    .logistics
-                    .countries
-                    .iter()
-                    .find(|(_, c)| c.capital == Some(city.province_id));
-                if capital.is_none() && map.zoom < 6.0 {
+                let is_capital = capitals::is_capital(&capital_set, city.province_id);
+                if !is_capital && map.zoom < 6.0 {
                     continue;
                 }
                 if city.x < source_rect.x
@@ -2551,12 +2550,12 @@ fn draw_map_viewer(
                 draw_circle(
                     x,
                     y,
-                    if capital.is_some() {
+                    if is_capital {
                         5.0 * label_scale
                     } else {
                         3.0 * label_scale
                     },
-                    if capital.is_some() {
+                    if is_capital {
                         Color::from_rgba(253, 210, 65, 255)
                     } else {
                         Color::from_rgba(245, 224, 168, 255)
@@ -2569,7 +2568,7 @@ fn draw_map_viewer(
                     1.0,
                     Color::from_rgba(25, 31, 38, 255),
                 );
-                if (map.zoom >= 20.0 || (capital.is_some() && map.zoom >= 3.0))
+                if (map.zoom >= 20.0 || (is_capital && map.zoom >= 3.0))
                     && city.display_name
                     && city_labels_drawn < MAX_CITY_LABELS_PER_FRAME
                 {
@@ -3175,6 +3174,7 @@ async fn main() {
     let mut production_view = production_ui::ProductionView::default();
     let mut army_view = army_ui::ArmyView::default();
     let mut hud = campaign_ui::Hud::default();
+    let mut politics_refreshed: Option<std::time::Instant> = None;
     let mut perf = frame_profiler::FrameProfiler::default();
     let mut peace_view = peace_ui::PeaceView::default();
     let mut production_rules;
@@ -3637,7 +3637,7 @@ async fn main() {
                     }
                 }
                 perf.mark("input");
-                session.advance_frame(
+                let advanced = session.advance_frame(
                     get_frame_time(),
                     &building_rules,
                     &production_rules,
@@ -3663,7 +3663,23 @@ async fn main() {
                         &mut hud.focus_view,
                     );
                 }
-                hud.politics = session.politics_display(&research_catalogue);
+                // `political_income` walks every modifier of the player's country, so it is
+                // not recomputed on every frame: only when game time moved, when a click or
+                // touch could have changed something, or at least twice a second.
+                let pointer_activity = is_mouse_button_pressed(MouseButton::Left)
+                    || is_mouse_button_pressed(MouseButton::Right)
+                    || is_mouse_button_released(MouseButton::Left)
+                    || is_mouse_button_released(MouseButton::Right)
+                    || !touches().is_empty();
+                if politics_refresh_due(
+                    advanced.hours > 0,
+                    pointer_activity,
+                    hud.politics.is_none(),
+                    politics_refreshed,
+                ) {
+                    hud.politics = session.politics_display(&research_catalogue);
+                    politics_refreshed = Some(std::time::Instant::now());
+                }
                 if hud.active == Some(Panel::Decisions) {
                     hud.decision_view
                         .refresh(&session, &research_catalogue, &research_rules);
@@ -4347,5 +4363,34 @@ async fn main() {
             }
         }
         next_frame().await;
+    }
+}
+
+/// Whether the HUD's political-power display must be recomputed this frame.
+fn politics_refresh_due(
+    time_advanced: bool,
+    pointer_activity: bool,
+    never_computed: bool,
+    last: Option<std::time::Instant>,
+) -> bool {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(500);
+    time_advanced || pointer_activity || never_computed || last.is_none_or(|t| t.elapsed() >= MAX_AGE)
+}
+
+#[cfg(test)]
+mod politics_refresh_tests {
+    use super::politics_refresh_due as due;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn recomputes_on_change_signals_and_otherwise_at_most_every_half_second() {
+        let fresh = Some(Instant::now());
+        assert!(!due(false, false, false, fresh), "idle, recent: reuse");
+        assert!(due(true, false, false, fresh), "game time moved");
+        assert!(due(false, true, false, fresh), "a click may have changed state");
+        assert!(due(false, false, true, fresh), "nothing computed yet");
+        assert!(due(false, false, false, None), "no timestamp");
+        let old = Instant::now().checked_sub(Duration::from_millis(600));
+        assert!(due(false, false, false, old), "older than 500 ms");
     }
 }
