@@ -1919,12 +1919,15 @@ impl GameSession {
         if h % 24 == 0 {
             self.tick_idea_cancels(cat, rules);
         }
+        let phase = crate::frame_profiler::phase("sim.campaign.on_actions");
         self.tick_on_actions(cat);
         self.flush_simulation_hooks(cat, rules);
+        drop(phase);
         if !self.campaign.queue.values().any(|a| {
             a.blocked.is_none()
                 && matches!(&a.payload, Payload::OnAction {hook, ..} if hook == "on_startup")
         }) {
+            let _phase = crate::frame_profiler::phase("sim.campaign.decisions");
             self.tick_decisions(cat, rules);
         }
     }

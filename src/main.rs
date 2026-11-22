@@ -3645,6 +3645,7 @@ async fn main() {
                     &research_rules,
                 );
                 perf.mark("simulation");
+                perf.absorb_phases();
                 if hud.active == Some(campaign_ui::Panel::Focus) {
                     if let Some(tag) = session.player_country.clone() {
                         if let Err(e) =
