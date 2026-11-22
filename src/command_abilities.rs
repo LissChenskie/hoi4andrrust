@@ -689,7 +689,7 @@ mod tests {
         w.countries.insert(
             "A".into(),
             CountryArmy {
-                templates: BTreeMap::from([("test".into(), template())]),
+                templates: BTreeMap::from([("test".into(), template())]).into(),
                 command_power: Some(10.0),
                 ..Default::default()
             },
@@ -768,7 +768,7 @@ mod tests {
         w.countries.insert(
             "A".into(),
             CountryArmy {
-                templates: BTreeMap::from([("test".into(), template())]),
+                templates: BTreeMap::from([("test".into(), template())]).into(),
                 ..Default::default()
             },
         );

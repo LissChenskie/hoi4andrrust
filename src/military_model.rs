@@ -932,9 +932,101 @@ impl Division {
     }
 }
 
+/// Source of revisions for [`TemplateMap`]. Globally unique, so a table that is
+/// replaced wholesale (new game, loaded save, civil-war split) can never be
+/// mistaken for the unchanged table another instance had at the same count.
+static NEXT_TEMPLATE_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_template_revision() -> u64 {
+    NEXT_TEMPLATE_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A country's division templates. Reads go through `Deref` and cost nothing
+/// extra; any `&mut` access (insert, remove, entry, get_mut, ...) gets a fresh
+/// revision through `DerefMut`, so caches derived from the templates can tell
+/// "unchanged" from "possibly changed" without comparing or copying them. The
+/// type system finds every writer, so none can be forgotten. The revision is not
+/// saved: a loaded table starts with a new one.
+#[derive(Debug)]
+pub struct TemplateMap {
+    map: BTreeMap<String, DivisionTemplate>,
+    rev: u64,
+}
+
+impl TemplateMap {
+    pub fn revision(&self) -> u64 {
+        self.rev
+    }
+}
+
+impl From<BTreeMap<String, DivisionTemplate>> for TemplateMap {
+    fn from(map: BTreeMap<String, DivisionTemplate>) -> Self {
+        Self {
+            map,
+            rev: next_template_revision(),
+        }
+    }
+}
+
+impl Default for TemplateMap {
+    fn default() -> Self {
+        BTreeMap::new().into()
+    }
+}
+
+impl Clone for TemplateMap {
+    /// The copy has the same content, so it keeps the same revision.
+    fn clone(&self) -> Self {
+        Self {
+            map: self.map.clone(),
+            rev: self.rev,
+        }
+    }
+}
+
+impl PartialEq for TemplateMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl std::ops::Deref for TemplateMap {
+    type Target = BTreeMap<String, DivisionTemplate>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for TemplateMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.rev = next_template_revision();
+        &mut self.map
+    }
+}
+
+impl<'a> IntoIterator for &'a TemplateMap {
+    type Item = (&'a String, &'a DivisionTemplate);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, DivisionTemplate>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+impl Serialize for TemplateMap {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.map.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TemplateMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        BTreeMap::deserialize(deserializer).map(Self::from)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CountryArmy {
-    pub templates: BTreeMap<String, DivisionTemplate>,
+    pub templates: TemplateMap,
     pub manpower_pool: u64,
     #[serde(default)]
     pub core_population: u64,

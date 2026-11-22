@@ -3371,7 +3371,7 @@ pub(crate) mod tests {
             "A".into(),
             CountryArmy {
                 manpower_pool: 500,
-                templates: BTreeMap::from([("test".into(), template())]),
+                templates: BTreeMap::from([("test".into(), template())]).into(),
                 ..Default::default()
             },
         );
@@ -3400,7 +3400,7 @@ pub(crate) mod tests {
         w.countries.insert(
             "A".into(),
             CountryArmy {
-                templates: BTreeMap::from([("test".into(), template())]),
+                templates: BTreeMap::from([("test".into(), template())]).into(),
                 ..Default::default()
             },
         );
@@ -3426,7 +3426,7 @@ pub(crate) mod tests {
             "A".into(),
             CountryArmy {
                 manpower_pool: u64::from(lost),
-                templates: BTreeMap::from([("test".into(), template())]),
+                templates: BTreeMap::from([("test".into(), template())]).into(),
                 ..Default::default()
             },
         );
@@ -3470,7 +3470,7 @@ pub(crate) mod tests {
             "A".into(),
             CountryArmy {
                 manpower_pool: 200,
-                templates: BTreeMap::from([("test".into(), template())]),
+                templates: BTreeMap::from([("test".into(), template())]).into(),
                 ..Default::default()
             },
         );

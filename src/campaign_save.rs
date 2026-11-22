@@ -225,7 +225,7 @@ mod tests {
             w.countries.insert(
                 tag.into(),
                 CountryArmy {
-                    templates: BTreeMap::from([("test".into(), template())]),
+                    templates: BTreeMap::from([("test".into(), template())]).into(),
                     manpower_pool: 10000,
                     army_xp: 100.0,
                     ..Default::default()

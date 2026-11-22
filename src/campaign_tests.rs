@@ -55,7 +55,7 @@ fn fixture() -> GameSession {
     s.military.countries.insert(
         "A".into(),
         CountryArmy {
-            templates: BTreeMap::from([("test".into(), template())]),
+            templates: BTreeMap::from([("test".into(), template())]).into(),
             manpower_pool: 10001,
             army_xp: 1000.,
             ..Default::default()

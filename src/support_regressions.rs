@@ -30,7 +30,7 @@ mod regressions {
         w.countries.insert(
             "A".into(),
             CountryArmy {
-                templates: BTreeMap::from([("test".into(), template())]),
+                templates: BTreeMap::from([("test".into(), template())]).into(),
                 ..Default::default()
             },
         );
