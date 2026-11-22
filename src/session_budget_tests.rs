@@ -313,3 +313,21 @@ fn template_revision_tracks_writes_clones_and_saves() {
         "a loaded table must not match a cached revision"
     );
 }
+
+#[test]
+fn failed_decision_initialization_is_retried_once_a_day_not_every_hour() {
+    let (_, _, cat, rr) = rules();
+    let mut s = context_session();
+    s.player_country = Some("A".into());
+    s.decisions_init_failed.insert("A".into(), (10, "boom".into()));
+    s.clock.elapsed_hours = 11;
+    s.initialize_decisions(&cat, &rr);
+    assert!(
+        !s.campaign.decisions.initialized.contains("A"),
+        "within 24 h of the failure the country is skipped"
+    );
+    s.clock.elapsed_hours = 10 + 24;
+    s.initialize_decisions(&cat, &rr);
+    assert!(s.campaign.decisions.initialized.contains("A"), "retried after a day");
+    assert!(!s.decisions_init_failed.contains_key("A"), "a success clears the failure");
+}

@@ -724,9 +724,19 @@ impl GameSession {
             {
                 continue;
             }
+            // A rolled-back initialization leaves `initialized` unset, and this runs from the
+            // hourly tick: without a pause every game hour would redo the full evaluation of
+            // every decision for this country (seconds each). Retry once per game day.
+            if self
+                .decisions_init_failed
+                .get(&t)
+                .is_some_and(|(hour, _)| self.clock.elapsed_hours < hour + 24)
+            {
+                continue;
+            }
             // Eligibility has no rewards; evaluate the definitions in ONE journal
             // per country and retain only true IDs plus explicit unknowns.
-            let _ = self.campaign_transaction(cat, rules, |j| {
+            let outcome = self.campaign_transaction(cat, rules, |j| {
                 for (id, record) in cat.scripts.decisions.iter() {
                     if !full && pdx::atom(&record.raw, "days_mission_timeout").is_none() {
                         continue;
@@ -753,6 +763,15 @@ impl GameSession {
                 }
                 Ok(())
             });
+            match outcome {
+                Ok(()) => {
+                    self.decisions_init_failed.remove(&t);
+                }
+                Err(e) => {
+                    self.decisions_init_failed
+                        .insert(t.clone(), (self.clock.elapsed_hours, e));
+                }
+            }
         }
     }
     pub fn tick_decisions(&mut self, cat: &ResearchCatalogue, rules: &ResearchRules) {

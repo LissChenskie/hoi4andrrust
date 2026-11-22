@@ -44,6 +44,11 @@ pub struct GameSession {
     /// rebuilds every context once.
     #[serde(skip)]
     pub(crate) research_ctx_templates: BTreeMap<String, Option<u64>>,
+    /// Countries whose decision initialization was rolled back: the game hour of the
+    /// failure and the reason. Retried at most once per game day (see
+    /// `initialize_decisions`). Derived and not saved: a loaded game simply retries.
+    #[serde(skip)]
+    pub(crate) decisions_init_failed: BTreeMap<String, (u64, String)>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -77,6 +82,7 @@ impl GameSession {
             military: crate::warfare::Warfare::default(),
             peace: crate::peace::PeaceSystem::default(),
             research_ctx_templates: BTreeMap::new(),
+            decisions_init_failed: BTreeMap::new(),
             campaign: Default::default(),
         }
     }
