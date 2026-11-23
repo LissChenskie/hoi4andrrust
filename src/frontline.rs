@@ -10,6 +10,28 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub type FrontId = u64;
+/// Divisions that stand on a friendly province of a front they are assigned to.
+/// One pass over the fronts: the per-division scan of every front it replaces was
+/// O(divisions x fronts x edges) every game hour.
+pub fn divisions_at_front<'a>(
+    fronts: impl IntoIterator<Item = (&'a BTreeSet<u64>, &'a [FrontEdge])>,
+    province_of: impl Fn(u64) -> Option<u32>,
+) -> std::collections::HashSet<u64> {
+    let mut out = std::collections::HashSet::new();
+    for (assigned, edges) in fronts {
+        if assigned.is_empty() {
+            continue;
+        }
+        let friendly: std::collections::HashSet<u32> = edges.iter().map(|e| e.friendly).collect();
+        for &id in assigned {
+            if province_of(id).is_some_and(|p| friendly.contains(&p)) {
+                out.insert(id);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FrontEdge {
     pub friendly: u32,
@@ -1304,5 +1326,43 @@ mod pocket_regressions {
                 .is_err()
         );
         assert_eq!(fronts.fronts[&id].edges, before);
+    }
+}
+
+#[cfg(test)]
+mod at_front_tests {
+    use super::*;
+
+    #[test]
+    fn matches_the_per_division_scan_it_replaces() {
+        let edge = |f, e| FrontEdge { friendly: f, enemy: e };
+        let a: BTreeSet<u64> = [1, 2, 3, 9].into();
+        let b: BTreeSet<u64> = [3, 4, 5].into();
+        let empty: BTreeSet<u64> = BTreeSet::new();
+        let ea = vec![edge(10, 20), edge(11, 21)];
+        let eb = vec![edge(12, 22)];
+        // id -> province; 9 has no division, 5 stands on a non-front province.
+        let province = |id: u64| match id {
+            1 => Some(10),
+            2 => Some(99),
+            3 => Some(12),
+            4 => Some(12),
+            5 => Some(13),
+            6 => Some(11),
+            _ => None,
+        };
+        let fronts: Vec<(&BTreeSet<u64>, &[FrontEdge])> =
+            vec![(&a, &ea), (&b, &eb), (&empty, &ea)];
+        let fast = divisions_at_front(fronts.iter().copied(), province);
+        for id in 0..12u64 {
+            let naive = fronts.iter().any(|(assigned, edges)| {
+                assigned.contains(&id)
+                    && province(id).is_some_and(|p| edges.iter().any(|e| e.friendly == p))
+            });
+            assert_eq!(fast.contains(&id), naive, "division {id}");
+        }
+        // 3 is at the front of b (province 12) though not of a; 6 is on a front
+        // province but assigned to none.
+        assert!(fast.contains(&3) && !fast.contains(&6));
     }
 }

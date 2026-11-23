@@ -2905,6 +2905,54 @@ impl Warfare {
         }
     }
 
+    /// The (country, division, target province) triples the AI may order to attack: idle,
+    /// unassigned fighting divisions next to a province an enemy controls, in division-id
+    /// order, at most 8. Runs every 6th hour over every division, so the neighbour test is
+    /// ordered cheapest first: most neighbours are controlled by the division's own country
+    /// and are rejected before `at_war` (which builds a key from two strings) or
+    /// `edge_allowed` run. All the tests are pure, so the order does not change the result.
+    pub(crate) fn ai_attack_candidates(
+        &self,
+        world: &World,
+        player: Option<&str>,
+    ) -> Vec<(String, u64, u32)> {
+        // A country that is at war with nobody has no enemy neighbour: in peacetime the
+        // whole pass is skipped.
+        let at_war: std::collections::HashSet<&str> = self
+            .wars
+            .iter()
+            .flat_map(|(a, b)| [a.as_str(), b.as_str()])
+            .collect();
+        if at_war.is_empty() {
+            return Vec::new();
+        }
+        self.divisions
+            .iter()
+            .filter(|(_, d)| {
+                at_war.contains(d.country.as_str())
+                    && Some(d.country.as_str()) != player
+                    && !self.command.membership.contains_key(&d.id)
+                    && d.fighting()
+                    && d.battle.is_none()
+                    && d.attack_delay == 0
+                    && matches!(d.order, DivisionOrder::Hold)
+            })
+            .filter_map(|(id, d)| {
+                world
+                    .geography
+                    .land_neighbors(d.province)
+                    .find(|e| {
+                        world
+                            .controller_of_province(e.to)
+                            .is_some_and(|c| c != d.country && self.at_war(&d.country, c))
+                            && self.edge_allowed(&d.country, d.province, e.to, world)
+                    })
+                    .map(|e| (d.country.clone(), *id, e.to))
+            })
+            .take(8)
+            .collect()
+    }
+
     pub fn tick_hour(
         &mut self,
         world: &mut World,
@@ -2914,14 +2962,21 @@ impl Warfare {
         player: Option<&str>,
     ) {
         self.simulated_hours = elapsed;
+        let ph = crate::frame_profiler::phase("sim.war.logistics");
         let mut logistics = std::mem::take(&mut self.logistics);
         logistics.tick(self, world, elapsed);
         self.logistics = logistics;
+        drop(ph);
+        let ph = crate::frame_profiler::phase("sim.war.air");
         let mut air = std::mem::take(&mut self.air);
         air.tick(self, world, elapsed);
         self.air = air;
+        drop(ph);
+        let ph = crate::frame_profiler::phase("sim.war.recruit");
         self.complete_manual_orders();
         self.tick_recruitment(world);
+        drop(ph);
+        let ph = crate::frame_profiler::phase("sim.war.fronts_plans");
         let initial_control_revision = world.control_revision;
         self.fronts.active_orders = self.plans.active_divisions();
         let mut fronts = std::mem::take(&mut self.fronts);
@@ -2941,6 +2996,8 @@ impl Warfare {
             .filter(|p| p.order_type == crate::operations::OrderType::AreaDefense)
             .map(|p| p.army)
             .collect();
+        drop(ph);
+        let ph = crate::frame_profiler::phase("sim.war.command_hq");
         self.abilities.tick(elapsed);
         self.tick_command_power();
         self.automatic_order = true;
@@ -2951,6 +3008,8 @@ impl Warfare {
             .retain(|id, _| self.divisions.get(id).is_some_and(|d| !d.destroyed));
         // Read-only per division, so it runs on several threads; the results are
         // applied afterwards in division order.
+        drop(ph);
+        let ph = crate::frame_profiler::phase("sim.war.bonuses");
         let ids: Vec<u64> = self.divisions.keys().copied().collect();
         let bonuses = hoi4_mobile::parallel::map(&ids, |&id| {
             let mut b = self.command.bonuses(id);
@@ -2962,15 +3021,24 @@ impl Warfare {
             d.command = command;
             d.ability_modifiers = ability;
         }
+        drop(ph);
         if self.divisions.is_empty() {
             return;
         }
+        let ph = crate::frame_profiler::phase("sim.war.division_loop");
         self.division_experience
             .retain(|id, _| self.divisions.get(id).is_some_and(|d| !d.destroyed));
         let training_xp_rate = self.military_define("UNIT_EXPERIENCE_PER_TRAINING_DAY", 0.0015);
         let mut training_gains = Vec::new();
         let mut completed_training = Vec::new();
         let mut country_exercise = BTreeMap::<String, f64>::new();
+        let at_front_ids = crate::frontline::divisions_at_front(
+            self.fronts
+                .fronts
+                .values()
+                .map(|f| (&f.assigned_divisions, f.edges.as_slice())),
+            |id| self.divisions.get(&id).map(|d| d.province),
+        );
         for d in self.divisions.values_mut().filter(|d| !d.destroyed) {
             d.attack_delay = d.attack_delay.saturating_sub(1);
             if d.battle.is_none() {
@@ -3017,10 +3085,7 @@ impl Warfare {
                 }
             }
             let manual = self.fronts.manual.contains(&d.id) || self.fronts.detached.contains(&d.id);
-            let at_front = self.fronts.fronts.values().any(|f| {
-                f.assigned_divisions.contains(&d.id)
-                    && f.edges.iter().any(|e| e.friendly == d.province)
-            });
+            let at_front = at_front_ids.contains(&d.id);
             let modifiers = self.countries.get(&d.country).map(|a| &a.modifiers);
             let get = |key: &str| modifiers.map_or(0.0, |m| m.value(key));
             let cap = (self.catalogue.rules.planning_cap
@@ -3069,20 +3134,28 @@ impl Warfare {
                 self.grant_division_xp(id, trained - current, false);
             }
         }
+        drop(ph);
+        let ph = crate::frame_profiler::phase("sim.war.movement");
         self.automatic_order = true;
         self.movement_step(world);
         self.automatic_order = false;
+        drop(ph);
+        let ph = crate::frame_profiler::phase("sim.war.battles");
         let battle_ids: Vec<_> = self
             .battles
             .iter()
             .filter(|(_, b)| b.outcome.is_none())
             .map(|(id, _)| *id)
             .collect();
-        let modifiers = self
-            .countries
-            .iter()
-            .map(|(tag, a)| (tag.clone(), a.modifiers.clone()))
-            .collect();
+        // Cloning every country's modifiers is only needed by `battle.step`.
+        let modifiers = if battle_ids.is_empty() {
+            Default::default()
+        } else {
+            self.countries
+                .iter()
+                .map(|(tag, a)| (tag.clone(), a.modifiers.clone()))
+                .collect()
+        };
         self.hourly_air = self.hourly_air_allocations();
         let mut country_combat_xp = BTreeMap::<String, f64>::new();
         let combat_unit_rate = self.military_define("UNIT_EXPERIENCE_PER_COMBAT_HOUR", 0.0001);
@@ -3154,6 +3227,7 @@ impl Warfare {
         for (country, xp) in country_combat_xp {
             self.grant_army_xp(&country, xp.min(combat_country_hour_cap));
         }
+        drop(ph);
         // Bounded completed battle archive. Active battle state is never discarded.
         let completed: Vec<_> = self
             .battles
@@ -3164,36 +3238,15 @@ impl Warfare {
         for id in completed.iter().take(completed.len().saturating_sub(32)) {
             self.battles.remove(id);
         }
+        let ph = crate::frame_profiler::phase("sim.war.ai");
         if self.ai_enabled && elapsed % 6 == 0 {
-            let candidates: Vec<_> = self
-                .divisions
-                .iter()
-                .filter(|(_, d)| {
-                    Some(d.country.as_str()) != player
-                        && !self.command.membership.contains_key(&d.id)
-                        && d.fighting()
-                        && d.battle.is_none()
-                        && d.attack_delay == 0
-                        && matches!(d.order, DivisionOrder::Hold)
-                })
-                .filter_map(|(id, d)| {
-                    world
-                        .geography
-                        .land_neighbors(d.province)
-                        .find(|e| {
-                            self.edge_allowed(&d.country, d.province, e.to, world)
-                                && world
-                                    .controller_of_province(e.to)
-                                    .is_some_and(|c| self.at_war(&d.country, c))
-                        })
-                        .map(|e| (d.country.clone(), *id, e.to))
-                })
-                .take(8)
-                .collect();
+            let candidates = self.ai_attack_candidates(world, player);
             for (tag, id, target) in candidates {
                 let _ = self.attack(&tag, &[id], target, world);
             }
         }
+        drop(ph);
+        let _ph = crate::frame_profiler::phase("sim.war.control_refresh");
         if world.control_revision != initial_control_revision {
             let mut logistics = std::mem::take(&mut self.logistics);
             if logistics.enabled {
@@ -3908,3 +3961,7 @@ mod designer_transactions {
         assert_eq!(db.edit_cost_with_modifiers(&t, &added, &m).unwrap(), 0.0);
     }
 }
+
+#[cfg(test)]
+#[path = "warfare_perf_tests.rs"]
+pub(crate) mod warfare_perf_tests;
