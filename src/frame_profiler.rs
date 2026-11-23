@@ -22,6 +22,30 @@ thread_local! {
     static PHASES: RefCell<Vec<(&'static str, f64)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Switch phase recording on or off without a `FrameProfiler` (performance probes).
+#[cfg(test)]
+pub fn set_phases_enabled(on: bool) {
+    PHASES_ENABLED.store(on, Ordering::Relaxed);
+}
+
+/// Take what this thread recorded, summed per phase: (name, total ms, calls).
+#[cfg(test)]
+pub fn take_phase_totals() -> Vec<(&'static str, f64, u32)> {
+    let drained = PHASES.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    let mut out: Vec<(&'static str, f64, u32)> = Vec::new();
+    for (name, ms) in drained {
+        match out.iter_mut().find(|e| e.0 == name) {
+            Some(e) => {
+                e.1 += ms;
+                e.2 += 1;
+            }
+            None => out.push((name, ms, 1)),
+        }
+    }
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
 /// Scoped timer for code deep inside the simulation, which has no access to the
 /// `FrameProfiler`. Records on drop into a thread-local list that the main loop
 /// drains with [`FrameProfiler::absorb_phases`]. Only the thread that created it

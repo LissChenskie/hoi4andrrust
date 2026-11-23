@@ -67,6 +67,32 @@ fn perf_probe_simulation_scaling() {
     }
 }
 
+/// Where a game hour and a game day go, per simulation phase (synthetic world).
+/// Phase timers record only the calling thread; work done on `parallel` workers is
+/// inside the phase of the caller.
+#[test]
+#[ignore]
+fn perf_probe_phase_breakdown() {
+    let (cat, rr) = (ResearchCatalogue::default(), ResearchRules::default());
+    let (br, pr) = (BuildingRules::default(), ProductionRules::default());
+    let mut s = session(80, 10);
+    crate::frame_profiler::set_phases_enabled(true);
+    let days = 20;
+    let start = Instant::now();
+    for _ in 0..24 * days {
+        s.advance_one_hour(&br, &pr, &cat, &rr);
+    }
+    let total = start.elapsed().as_secs_f64() * 1000.0;
+    crate::frame_profiler::set_phases_enabled(false);
+    println!("80 countries / 800 states: {:.3} ms per game hour avg", total / f64::from(24 * days));
+    for (name, ms, calls) in crate::frame_profiler::take_phase_totals() {
+        println!(
+            "  {name:<30} total {ms:9.2} ms  calls {calls:5}  per call {:8.4} ms",
+            ms / f64::from(calls)
+        );
+    }
+}
+
 #[test]
 #[ignore]
 fn perf_probe_country_economy_cost() {
@@ -181,6 +207,7 @@ fn perf_probe_war_with_many_divisions() {
         }
         war.declare_war("A", "B", &world).unwrap();
         let hours = 72u64;
+        crate::frame_profiler::set_phases_enabled(true);
         let mut worst = 0f64;
         let start = Instant::now();
         for hour in 0..hours {
@@ -208,6 +235,21 @@ fn perf_probe_war_with_many_divisions() {
             worst,
             war.battles.len()
         );
+        crate::frame_profiler::set_phases_enabled(false);
+        // Old vs new AI candidate search on the final state, alternated in one process.
+        let (mut t_old, mut t_new) = (0f64, 0f64);
+        for _ in 0..30 {
+            let t = Instant::now();
+            std::hint::black_box(crate::warfare::warfare_perf_tests::naive_candidates(&war, &world, None));
+            t_old += t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            std::hint::black_box(war.ai_attack_candidates(&world, None));
+            t_new += t.elapsed().as_secs_f64() * 1000.0;
+        }
+        println!("      ai candidates: original {:.3} ms, now {:.3} ms per call", t_old / 30.0, t_new / 30.0);
+        for (name, ms, calls) in crate::frame_profiler::take_phase_totals().into_iter().take(12) {
+            println!("      {name:<24} {:8.3} ms/hour", ms / f64::from(calls));
+        }
     }
 }
 
