@@ -11,8 +11,11 @@ use hoi4_mobile::script_validation::{atom, body, check_event, event, field, fiel
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
+    ops::{Deref, DerefMut},
 };
+
 #[path = "decisions.rs"]
 pub mod decisions;
 #[path = "on_actions.rs"]
@@ -360,6 +363,81 @@ struct Journal<'a> {
     deferred_hooks: std::collections::VecDeque<on_actions::HookCall>,
     hook_depth: usize,
 }
+
+/// Read accesses to a country's research must not stage a clone: the campaign
+/// interpreter evaluates predicates far more often than it changes research.
+/// Staging is deferred until the first mutable access through `DerefMut`, so a
+/// read-only transaction can be discarded without an expensive global commit.
+struct ResearchGuard<'j, 'a> {
+    journal: &'j mut Journal<'a>,
+    tag: String,
+    fallback: OnceCell<CountryResearch>,
+}
+impl<'j, 'a> ResearchGuard<'j, 'a> {
+    fn eval_context(&self) -> crate::research_script::EvalContext<'_> {
+        crate::research_script::EvalContext {
+            date: Some(self.journal.s.clock.date),
+            global_flags: Some(&self.journal.globals),
+            at_war: Some(
+                self.journal
+                    .s
+                    .military
+                    .wars
+                    .iter()
+                    .any(|(a, b)| a == &self.tag || b == &self.tag),
+            ),
+        }
+    }
+}
+impl Deref for ResearchGuard<'_, '_> {
+    type Target = CountryResearch;
+    fn deref(&self) -> &Self::Target {
+        self.journal
+            .research
+            .get(&self.tag)
+            .or_else(|| self.journal.s.research.country(&self.tag))
+            .unwrap_or_else(|| {
+                self.fallback.get_or_init(|| {
+                    let mut c = CountryResearch::new(0, self.journal.rules);
+                    c.context.tag = self.tag.clone();
+                    c.context.original_tag = self.tag.clone();
+                    c
+                })
+            })
+    }
+}
+impl DerefMut for ResearchGuard<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let tag = self.tag.clone();
+        let fallback = self.fallback.take();
+        let journal = &mut *self.journal;
+        let Journal {
+            s,
+            rules,
+            research,
+            globals,
+            ..
+        } = journal;
+        research.entry(tag.clone()).or_insert_with(|| {
+            let mut c = fallback.or_else(|| s.research.country(&tag).cloned()).unwrap_or_else(|| {
+                let mut c = CountryResearch::new(0, rules);
+                c.context.tag = tag.clone();
+                c.context.original_tag = tag.clone();
+                c
+            });
+            c.context.date = Some(s.clock.date);
+            c.context.global_flags = globals.clone();
+            c.context.at_war = Some(
+                s.military
+                    .wars
+                    .iter()
+                    .any(|(a, b)| a == &tag || b == &tag),
+            );
+            c
+        })
+    }
+}
+
 impl<'a> Journal<'a> {
     fn new(s: &'a GameSession, cat: &'a ResearchCatalogue, rules: &'a ResearchRules) -> Self {
         Self {
@@ -451,7 +529,12 @@ impl<'a> Journal<'a> {
             return Err(format!("Invalid state {raw}"));
         }
         let id = n as u32;
-        self.s.world.states.contains_key(&id).then_some(id).ok_or_else(|| format!("Unknown state {id}"))
+        self.s
+            .world
+            .states
+            .contains_key(&id)
+            .then_some(id)
+            .ok_or_else(|| format!("Unknown state {id}"))
     }
     /// Summed modifier of a country, seeing changes staged by this script.
     fn modifier_of(&self, t: &str, key: &str) -> f64 {
@@ -461,32 +544,12 @@ impl<'a> Journal<'a> {
             .map_or(0., |r| r.modifier(key))
     }
     /// Read-only view of a country in the same environment `research` gives
-    /// (current date, this transaction's global flags). It borrows the session's
-    /// copy when that already matches instead of cloning the whole country for a
-    /// read; otherwise it falls back to the staged copy.
-    fn research_ro(&mut self, t: &str) -> &CountryResearch {
-        let session_copy_is_current = !self.research.contains_key(t)
-            && self.s.research.country(t).is_some_and(|c| {
-                c.context.date == Some(self.s.clock.date) && c.context.global_flags == self.globals
-            });
-        if session_copy_is_current {
-            return self.s.research.country(t).expect("checked above");
+    fn research(&mut self, t: &str) -> ResearchGuard<'_, 'a> {
+        ResearchGuard {
+            journal: self,
+            tag: t.to_owned(),
+            fallback: OnceCell::new(),
         }
-        self.research(t)
-    }
-    fn research(&mut self, t: &str) -> &mut CountryResearch {
-        let c = self.research.entry(t.into()).or_insert_with(|| {
-            self.s.research.country(t).cloned().unwrap_or_else(|| {
-                let mut c = CountryResearch::new(0, self.rules);
-                c.context.tag = t.into();
-                c.context.original_tag = t.into();
-                c
-            })
-        });
-        c.context.date = Some(self.s.clock.date);
-        c.context.global_flags = self.globals.clone();
-        c.context.at_war = Some(self.s.military.wars.iter().any(|(a, b)| a == t || b == t));
-        c
     }
     fn num(&mut self, a: &str, c: &Context) -> Result<f64, String> {
         if let Ok(n) = a.parse::<f64>() {
@@ -541,7 +604,7 @@ impl<'a> Journal<'a> {
         } else {
             (self.tag(c)?, name)
         };
-        self.research_ro(&t)
+        self.research(&t)
             .context
             .variables
             .get(key)
@@ -767,7 +830,7 @@ impl<'a> Journal<'a> {
                         .iter()
                         .find(|e| e.key == "progress")
                         .ok_or("Progress comparator missing")?;
-                    let progress = if self.research_ro(&t).context.completed_focuses.contains(id) {
+                    let progress = if self.research(&t).context.completed_focuses.contains(id) {
                         1.
                     } else {
                         self.state
@@ -790,7 +853,7 @@ impl<'a> Journal<'a> {
                 }
                 "has_completed_focus" => {
                     let t = self.tag(c)?;
-                    self.research_ro(&t)
+                    self.research(&t)
                         .context
                         .completed_focuses
                         .contains(atom(e)?)
@@ -828,7 +891,7 @@ impl<'a> Journal<'a> {
                     if e.key == "tag" {
                         tag == target
                     } else {
-                        self.research_ro(&tag).context.original_tag == target
+                        self.research(&tag).context.original_tag == target
                     }
                 }
                 "is_core_of" | "is_claimed_by" | "is_owned_by" | "is_controlled_by"
@@ -923,8 +986,14 @@ impl<'a> Journal<'a> {
                 }
                 _ => {
                     let t = self.tag(c)?;
-                    crate::research_script::evaluate(std::slice::from_ref(e), self.research_ro(&t))
-                        .ok_or_else(|| format!("Unknown predicate {}", e.key))?
+                    let country = self.research(&t);
+                    let overlay = country.eval_context();
+                    crate::research_script::evaluate_with(
+                        std::slice::from_ref(e),
+                        &country,
+                        overlay,
+                    )
+                    .ok_or_else(|| format!("Unknown predicate {}", e.key))?
                 }
             };
             ok &= v;
@@ -1192,7 +1261,7 @@ impl<'a> Journal<'a> {
                     Some("no") => Some(false),
                     _ => return Err("elections_allowed requires bool".into()),
                 };
-                let r = self.research(&t);
+                let mut r = self.research(&t);
                 if let Some(party) = &party {
                     r.context.ideology = Some(party.clone());
                 }
@@ -1342,7 +1411,7 @@ impl<'a> Journal<'a> {
                     .get(&t)
                     .map(|a| a.modifiers.flags.clone())
                     .unwrap_or_default();
-                let r = self.research(&t);
+                let mut r = self.research(&t);
                 if !r.flags_authoritative {
                     r.flags.extend(legacy);
                     r.flags_authoritative = true;
@@ -1558,8 +1627,8 @@ impl<'a> Journal<'a> {
                 let ideology = field(b, "ideology")?.to_owned();
                 let delta = self.num(field(b, "popularity")?, c)?;
                 let t = self.tag(c)?;
-                let map = self
-                    .research(&t)
+                let mut country = self.research(&t);
+                let map = country
                     .context
                     .party_popularities
                     .as_mut()
@@ -1642,10 +1711,10 @@ impl<'a> Journal<'a> {
                 }
                 let t = self.tag(c)?;
                 let (cat, rules, date) = (self.cat, self.rules, self.s.clock.date);
-                let r = self.research(&t);
+                let mut r = self.research(&t);
                 let pending = std::mem::take(&mut r.pending_effects);
                 crate::research_script::apply_effects(
-                    r,
+                    &mut r,
                     std::slice::from_ref(e),
                     cat,
                     rules,
@@ -1703,10 +1772,9 @@ impl GameSession {
             globals,
             ..
         } = j;
-        // Modifiers, command bonuses and building slots depend only on the data
-        // below; most transactions (decision checks, cached eligibility) change
-        // none of it and used to pay for a full recompute of every country,
-        // every division and every state.
+        // Most script evaluations are pure predicates. Rebuilding military
+        // modifiers and all state slot counts for those is quadratic in the
+        // number of decisions and was the dominant cost of a simulation hour.
         let world_touched = !research.is_empty()
             || !stock.is_empty()
             || !men.is_empty()
@@ -1719,6 +1787,13 @@ impl GameSession {
             Cow::Owned(st) if st.dynamic_modifiers != self.campaign.dynamic_modifiers
                 || st.extra_shared_slots != self.campaign.extra_shared_slots
         );
+        let changed = matches!(&state, Cow::Owned(_))
+            || globals != self.research.global_flags
+            || world_touched
+            || campaign_inputs_changed;
+        if !changed {
+            return Ok(result);
+        }
         if let Cow::Owned(state) = state {
             self.campaign = state;
         }

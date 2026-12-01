@@ -140,7 +140,7 @@ impl Journal<'_> {
         // evaluator does not short-circuit, so an unsupported trigger elsewhere
         // in the block (has_dlc, ...) used to turn every foreign decision into an
         // error for every country.
-        let original_tag = self.research_ro(tag).context.original_tag.clone();
+        let original_tag = self.research(tag).context.original_tag.clone();
         let foreign = [
             pdx::block(&category.raw, "allowed").unwrap_or(&[]),
             pdx::block(&record.raw, "allowed").unwrap_or(&[]),
@@ -775,6 +775,7 @@ impl GameSession {
         }
     }
     pub fn tick_decisions(&mut self, cat: &ResearchCatalogue, rules: &ResearchRules) {
+        let revision = self.campaign.decisions.revision;
         if cat.scripts.decisions.is_empty()
             && self
                 .campaign
@@ -974,8 +975,10 @@ impl GameSession {
                 }
             }
         }
-        self.military.refresh_modifiers(&self.research);
-        self.refresh_research_building_slots();
+        if self.campaign.decisions.revision != revision {
+            self.military.refresh_modifiers(&self.research);
+            self.refresh_research_building_slots();
+        }
     }
 }
 
@@ -1033,6 +1036,26 @@ mod tests {
             &Default::default(),
         )
     }
+    #[test]
+    fn read_only_transaction_uses_current_date_without_committing() {
+        let (mut s, cat) = fixture("d={available={date>1937.1.1}}");
+        s.clock.date = crate::game::GameDate {
+            year: 1938,
+            month: 1,
+            day: 1,
+        };
+        let revision = s.campaign.decisions.revision;
+        let predicates = parse_pdx("date>1937.1.1 has_war=no").unwrap();
+        let ok = s
+            .campaign_transaction(&cat, &Default::default(), |j| {
+                j.conditions(&predicates, &Context::country("A"), 0)
+            })
+            .unwrap();
+        assert!(ok);
+        assert_eq!(s.campaign.decisions.revision, revision);
+        assert!(s.research.country("A").unwrap().context.date.is_none());
+    }
+
     #[test]
     fn timed_decision_pays_once_modifies_real_consumers_and_removes_once_after_restore() {
         let (mut s, cat) = fixture(

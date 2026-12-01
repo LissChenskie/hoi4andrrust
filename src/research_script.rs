@@ -201,16 +201,42 @@ fn disjunction(v: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
     }
     if unknown { None } else { Some(false) }
 }
-pub fn evaluate(entries: &[Entry], country: &CountryResearch) -> Option<bool> {
-    evaluate_depth(entries, country, 0)
+/// Session-derived values that a caller can overlay without cloning or
+/// staging a whole `CountryResearch`. The campaign journal evaluates many more
+/// predicates than it mutates research, so this keeps read-only evaluations cheap.
+#[derive(Clone, Copy, Default)]
+pub struct EvalContext<'a> {
+    pub date: Option<GameDate>,
+    pub global_flags: Option<&'a BTreeSet<String>>,
+    pub at_war: Option<bool>,
 }
-fn evaluate_depth(entries: &[Entry], c: &CountryResearch, depth: u8) -> Option<bool> {
+pub fn evaluate(entries: &[Entry], country: &CountryResearch) -> Option<bool> {
+    evaluate_with(entries, country, EvalContext::default())
+}
+pub fn evaluate_with(
+    entries: &[Entry],
+    country: &CountryResearch,
+    overlay: EvalContext<'_>,
+) -> Option<bool> {
+    evaluate_depth(entries, country, 0, overlay)
+}
+fn evaluate_depth(
+    entries: &[Entry],
+    c: &CountryResearch,
+    depth: u8,
+    overlay: EvalContext<'_>,
+) -> Option<bool> {
     if depth > 64 {
         return None;
     }
-    conjunction(parts(entries, c, depth + 1))
+    conjunction(parts(entries, c, depth + 1, overlay))
 }
-fn parts(entries: &[Entry], c: &CountryResearch, depth: u8) -> Vec<Option<bool>> {
+fn parts(
+    entries: &[Entry],
+    c: &CountryResearch,
+    depth: u8,
+    overlay: EvalContext<'_>,
+) -> Vec<Option<bool>> {
     if depth > 64 {
         return vec![None];
     }
@@ -234,7 +260,7 @@ fn parts(entries: &[Entry], c: &CountryResearch, depth: u8) -> Vec<Option<bool>>
                 if e.key.eq_ignore_ascii_case("else") || e.key.eq_ignore_ascii_case("else_if") {
                     None
                 } else {
-                    predicate(e, c, depth)
+                    predicate(e, c, depth, overlay)
                 },
             );
             continue;
@@ -265,6 +291,7 @@ fn parts(entries: &[Entry], c: &CountryResearch, depth: u8) -> Vec<Option<bool>>
                     crate::pdx::keyword_block(body, "limit").unwrap_or(&[]),
                     c,
                     depth + 1,
+                    overlay,
                 )
             } {
                 Some(false) => continue,
@@ -282,7 +309,7 @@ fn parts(entries: &[Entry], c: &CountryResearch, depth: u8) -> Vec<Option<bool>>
                         })
                         .cloned()
                         .collect::<Vec<_>>();
-                    value = evaluate_depth(&selected, c, depth + 1);
+                    value = evaluate_depth(&selected, c, depth + 1, overlay);
                     break;
                 }
             }
@@ -314,8 +341,11 @@ pub fn numeric(raw: &str, c: &CountryResearch) -> Option<f64> {
         .or(fallback)
         .filter(|n| n.is_finite())
 }
-fn predicate(e: &Entry, c: &CountryResearch, d: u8) -> Option<bool> {
+fn predicate(e: &Entry, c: &CountryResearch, d: u8, overlay: EvalContext<'_>) -> Option<bool> {
     let ctx = &c.context;
+    let global_flags = overlay.global_flags.unwrap_or(&ctx.global_flags);
+    let date = overlay.date.or(ctx.date);
+    let at_war = overlay.at_war.or(ctx.at_war);
     let raw = e.atom();
     let nested = e.block().unwrap_or(&[]);
     let yesno = |value: Option<bool>| match raw {
@@ -324,15 +354,19 @@ fn predicate(e: &Entry, c: &CountryResearch, d: u8) -> Option<bool> {
         _ => None,
     };
     match e.key.as_str() {
-        "AND" | "and" | "ROOT" | "THIS" if e.block().is_some() => evaluate_depth(nested, c, d),
-        "OR" | "or" => disjunction(parts(nested, c, d)),
-        "NOT" | "not" | "NOR" | "nor" => disjunction(parts(nested, c, d)).map(|v| !v),
-        "NAND" | "nand" => evaluate_depth(nested, c, d).map(|v| !v),
+        "AND" | "and" | "ROOT" | "THIS" if e.block().is_some() => {
+            evaluate_depth(nested, c, d, overlay)
+        }
+        "OR" | "or" => disjunction(parts(nested, c, d, overlay)),
+        "NOT" | "not" | "NOR" | "nor" => {
+            disjunction(parts(nested, c, d, overlay)).map(|v| !v)
+        }
+        "NAND" | "nand" => evaluate_depth(nested, c, d, overlay).map(|v| !v),
         "always" => yesno(Some(true)),
         "tag" => raw.map(|v| ctx.tag == v),
         "original_tag" => raw.map(|v| ctx.original_tag == v),
         "has_country_flag" => raw.map(|v| c.flags.contains(v)),
-        "has_global_flag" => raw.map(|v| ctx.global_flags.contains(v)),
+        "has_global_flag" => raw.map(|v| global_flags.contains(v)),
         "has_tech" | "has_technology" => raw.map(|v| c.researched.contains(v)),
         "has_completed_focus" => raw.map(|v| ctx.completed_focuses.contains(v)),
         "has_idea" => raw.map(|v| ctx.ideas.contains(v)),
@@ -364,10 +398,10 @@ fn predicate(e: &Entry, c: &CountryResearch, d: u8) -> Option<bool> {
             )
         }
         "is_in_faction" => yesno(ctx.faction.as_ref().map(|v| !v.is_empty())),
-        "has_war" => yesno(ctx.at_war),
+        "has_war" => yesno(at_war),
         "is_subject" => yesno(ctx.is_subject),
         "is_puppet_of" => Some(ctx.overlord.as_deref()? == raw?),
-        "date" => compare(ctx.date?, &e.operator, parse_date(raw?)?),
+        "date" => compare(date?, &e.operator, parse_date(raw?)?),
         "has_game_rule" => {
             let rule = atom(nested, "rule")?;
             Some(ctx.rules.get(rule)?.as_str() == atom(nested, "option")?)
@@ -399,9 +433,10 @@ fn predicate(e: &Entry, c: &CountryResearch, d: u8) -> Option<bool> {
                 .collect::<Vec<_>>(),
             c,
             d,
+            overlay,
         ),
         // Scope switches to other countries cannot be evaluated using THIS country's facts.
-        key if key == ctx.tag && e.block().is_some() => evaluate_depth(nested, c, d),
+        key if key == ctx.tag && e.block().is_some() => evaluate_depth(nested, c, d, overlay),
         key if ctx.variables.contains_key(key) => {
             compare(ctx.variables[key], &e.operator, raw?.parse::<f64>().ok()?)
         }

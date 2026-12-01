@@ -111,6 +111,12 @@ impl GameState {
     pub const HOURS_PER_DAY: u32 = 24;
     pub const MAX_HOURLY_TICKS_PER_FRAME: u32 = 192;
     pub const MAX_BACKLOG_HOURS: f64 = 768.0;
+    /// Hard wall-clock ceiling for simulation work inside one rendered frame.
+    /// At high speed the campaign can queue hundreds of hours; processing all
+    /// of them in one frame froze the UI for tens of seconds. Unfinished hours
+    /// stay in the bounded accumulator and are consumed by later frames.
+    pub const MAX_SIMULATION_TIME_PER_FRAME: std::time::Duration =
+        std::time::Duration::from_millis(10);
 
     pub fn toggle_pause(&mut self) {
         self.paused = !self.paused;
@@ -155,6 +161,12 @@ impl GameState {
     /// inside it when they were taken out.
     pub fn return_hours(&mut self, hours: u32) {
         self.accumulator = (self.accumulator + f64::from(hours)).min(Self::MAX_BACKLOG_HOURS);
+    }
+
+    /// Return hours that the frame budget could not finish. They keep their
+    /// place in the queue: the next frame consumes them before newer hours.
+    pub fn requeue_hours(&mut self, hours: u32) {
+        self.return_hours(hours);
     }
 
     /// Hours that are scheduled but not simulated yet (including the fraction).
@@ -376,6 +388,20 @@ mod tests {
                 month: 1,
                 day: 17
             }
+        );
+    }
+
+    #[test]
+    fn requeued_hours_stay_ahead_of_newer_accumulation() {
+        let mut game = GameState::default();
+        game.paused = false;
+        game.requeue_hours(10);
+        assert_eq!(game.accumulate_hours(1.0e-6), 10);
+        game.requeue_hours(3);
+        game.requeue_hours(GameState::MAX_BACKLOG_HOURS as u32);
+        assert_eq!(
+            game.accumulate_hours(1.0e-6),
+            GameState::MAX_HOURLY_TICKS_PER_FRAME
         );
     }
 
