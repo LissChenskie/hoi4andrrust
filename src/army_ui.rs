@@ -1331,7 +1331,11 @@ pub fn draw_counters(
         }
     }
     let mouse = vec2(mouse_position().0, mouse_position().1);
-    for c in crate::army_controls::counters(world, w, source, area) {
+    let counters = crate::army_controls::counters(world, w, source, area);
+    let visible_counters = counters
+        .iter()
+        .filter(|c| c.rect.right() >= area.x && c.rect.x <= area.right() && c.rect.bottom() >= area.y && c.rect.y <= area.bottom());
+    for c in visible_counters {
         let selected = c.ids.iter().any(|id| view.selected.contains(id));
         let battle = c.ids.iter().any(|id| w.divisions[id].battle.is_some());
         let army_color = c

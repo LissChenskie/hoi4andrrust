@@ -2405,290 +2405,249 @@ fn draw_map_viewer(
         );
         let source_rect = map.source_rect();
         let placing = construction_view.open && construction_view.map_placement;
-        if placing {
-            if let Some(tag) = player_country {
-                let signature = construction_map::signature(
-                    world,
-                    tag,
-                    construction_view.selected_building,
-                    construction_queue,
-                    building_rules,
-                );
-                if map.construction_overlay_signature != Some(signature) {
-                    let colors = construction_map::state_colors(
+        {
+            let _p = frame_profiler::phase("draw.map_prepare");
+            if placing {
+                if let Some(tag) = player_country {
+                    let signature = construction_map::signature(
                         world,
                         tag,
                         construction_view.selected_building,
                         construction_queue,
                         building_rules,
                     );
-                    let rgba = construction_map::rgba_pixels(&map.state_ids_by_pixel, &colors);
-                    let texture = Texture2D::from_rgba8(map.width as u16, map.height as u16, &rgba);
-                    texture.set_filter(FilterMode::Nearest);
-                    map.construction_overlay_texture = Some(texture);
-                    map.construction_overlay_signature = Some(signature);
+                    if map.construction_overlay_signature != Some(signature) {
+                        let colors = construction_map::state_colors(
+                            world,
+                            tag,
+                            construction_view.selected_building,
+                            construction_queue,
+                            building_rules,
+                        );
+                        let rgba = construction_map::rgba_pixels(&map.state_ids_by_pixel, &colors);
+                        let texture =
+                            Texture2D::from_rgba8(map.width as u16, map.height as u16, &rgba);
+                        texture.set_filter(FilterMode::Nearest);
+                        map.construction_overlay_texture = Some(texture);
+                        map.construction_overlay_signature = Some(signature);
+                    }
                 }
+            } else {
+                // The original map texture is never altered: leaving placement
+                // restores political/resource/terrain colors on this very frame.
+                map.construction_overlay_texture = None;
+                map.construction_overlay_signature = None;
             }
-        } else {
-            // The original map texture is never altered: leaving placement
-            // restores political/resource/terrain colors on this very frame.
-            map.construction_overlay_texture = None;
-            map.construction_overlay_signature = None;
-        }
-        // GPU memory budget: the political map and borders are persistent,
-        // but terrain/resources share a single optional texture. Construction
-        // placement releases it while displaying the political base layer.
-        if placing || map.map_mode == MapMode::Political {
-            map.active_mode_texture = None;
-        } else if map.active_mode_texture.as_ref().map(|(mode, _)| *mode) != Some(map.map_mode) {
-            map.active_mode_texture = Some((
-                map.map_mode,
-                map.color_palette.texture_from_rgb(
-                    map.width,
-                    map.height,
-                    &map.rgb_pixels,
-                    3,
+            // GPU memory budget: the political map and borders are persistent,
+            // but terrain/resources share a single optional texture. Construction
+            // placement releases it while displaying the political base layer.
+            if placing || map.map_mode == MapMode::Political {
+                map.active_mode_texture = None;
+            } else if map.active_mode_texture.as_ref().map(|(mode, _)| *mode) != Some(map.map_mode)
+            {
+                map.active_mode_texture = Some((
                     map.map_mode,
-                ),
-            ));
+                    map.color_palette.texture_from_rgb(
+                        map.width,
+                        map.height,
+                        &map.rgb_pixels,
+                        3,
+                        map.map_mode,
+                    ),
+                ));
+            }
+            map.sync_control(world);
         }
-        map.sync_control(world);
         let mode_texture = map
             .active_mode_texture
             .as_ref()
             .map(|(_, texture)| texture)
             .unwrap_or(&map.political_texture);
-        draw_texture_ex(
-            mode_texture,
-            rect.x,
-            rect.y,
-            WHITE,
-            DrawTextureParams {
-                source: Some(source_rect),
-                dest_size: Some(vec2(rect.w, rect.h)),
-                ..Default::default()
-            },
-        );
-        if placing {
-            if let Some(overlay) = &map.construction_overlay_texture {
-                draw_texture_ex(
-                    overlay,
-                    rect.x,
-                    rect.y,
-                    WHITE,
-                    DrawTextureParams {
-                        source: Some(source_rect),
-                        dest_size: Some(vec2(rect.w, rect.h)),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-        // Keep state/country boundaries crisp above the color heatmap.
-        draw_texture_ex(
-            &map.map_border_texture,
-            rect.x,
-            rect.y,
-            WHITE,
-            DrawTextureParams {
-                source: Some(source_rect),
-                dest_size: Some(vec2(rect.w, rect.h)),
-                ..Default::default()
-            },
-        );
-        battle_plan_ui::draw_map(
-            world,
-            military,
-            army_view,
-            player_country,
-            source_rect,
-            rect,
-            game.paused,
-        );
-        army_ui::draw_counters(
-            world,
-            military,
-            player_country,
-            army_view,
-            source_rect,
-            rect,
-            hud.blocked(mouse)
-                || army_ui::is_over_panel(mouse, army_view)
-                || province_inspector_bounds(
-                    selected.is_some(),
-                    construction_view.open,
-                    production_view.open,
-                    research_view.open,
-                    army_view,
-                )
-                .is_some_and(|r| r.contains(mouse)),
-        );
-        // Capital cities remain visible at strategic zoom; lower-value towns appear on zoom.
-        if map.zoom >= 1.5 {
-            let label_scale = (map.zoom.sqrt() * 0.72).clamp(0.65, 1.25);
-            // Text rendering is much more expensive than map sprites, especially on mobile GPUs.
-            // Keep markers visible, but cap actual city-name labels per frame.
-            const MAX_CITY_LABELS_PER_FRAME: usize = 72;
-            let mut city_labels_drawn = 0usize;
-            let capital_set =
-                capitals::capital_provinces(military.logistics.countries.values().map(|c| c.capital));
-            for marker_index in map.city_grid.visible(source_rect) {
-                let city = &map.city_markers[marker_index];
-                let is_capital = capitals::is_capital(&capital_set, city.province_id);
-                if !is_capital && map.zoom < 6.0 {
-                    continue;
-                }
-                if city.x < source_rect.x
-                    || city.x > source_rect.x + source_rect.w
-                    || city.y < source_rect.y
-                    || city.y > source_rect.y + source_rect.h
-                {
-                    continue;
-                }
-                let x = rect.x + (city.x - source_rect.x) / source_rect.w * rect.w;
-                let y = rect.y + (city.y - source_rect.y) / source_rect.h * rect.h;
-                draw_circle(
-                    x,
-                    y,
-                    if is_capital {
-                        5.0 * label_scale
-                    } else {
-                        3.0 * label_scale
-                    },
-                    if is_capital {
-                        Color::from_rgba(253, 210, 65, 255)
-                    } else {
-                        Color::from_rgba(245, 224, 168, 255)
-                    },
-                );
-                draw_circle_lines(
-                    x,
-                    y,
-                    4.3 * label_scale,
-                    1.0,
-                    Color::from_rgba(25, 31, 38, 255),
-                );
-                if (map.zoom >= 20.0 || (is_capital && map.zoom >= 3.0))
-                    && city.display_name
-                    && city_labels_drawn < MAX_CITY_LABELS_PER_FRAME
-                {
-                    let name = city.name.trim();
-                    let size = (10.0 * label_scale).clamp(9.0, 13.0);
-                    let width_scale = size / 13.0;
-                    let text_width = city.label_width * width_scale;
-                    draw_rectangle(
-                        x + 6.0,
-                        y - size - 3.0,
-                        text_width + 7.0,
-                        size + 5.0,
-                        Color::from_rgba(15, 22, 29, 220),
+        {
+            let _p = frame_profiler::phase("draw.map_textures");
+            draw_texture_ex(
+                mode_texture,
+                rect.x,
+                rect.y,
+                WHITE,
+                DrawTextureParams {
+                    source: Some(source_rect),
+                    dest_size: Some(vec2(rect.w, rect.h)),
+                    ..Default::default()
+                },
+            );
+            if placing {
+                if let Some(overlay) = &map.construction_overlay_texture {
+                    draw_texture_ex(
+                        overlay,
+                        rect.x,
+                        rect.y,
+                        WHITE,
+                        DrawTextureParams {
+                            source: Some(source_rect),
+                            dest_size: Some(vec2(rect.w, rect.h)),
+                            ..Default::default()
+                        },
                     );
-                    draw_ui_text(name, x + 9.0, y - 2.0, size, WHITE);
-                    city_labels_drawn += 1;
                 }
             }
+            // Keep state/country boundaries crisp above the color heatmap.
+            draw_texture_ex(
+                &map.map_border_texture,
+                rect.x,
+                rect.y,
+                WHITE,
+                DrawTextureParams {
+                    source: Some(source_rect),
+                    dest_size: Some(vec2(rect.w, rect.h)),
+                    ..Default::default()
+                },
+            );
         }
-        // Use the imported province geometry, naval-base levels and air-base
-        // levels for overlays. These are map labels, not new controls or
-        // additional simulated assets. Cap draw calls for mobile GPUs.
-        if map.zoom >= 3.0 {
-            let mut shown = 0usize;
-            for (&province, condition) in &military.conditions {
-                if condition.naval_base == 0 || shown >= 110 {
-                    continue;
-                }
-                let Some(center) = world
-                    .geography
-                    .provinces
-                    .get(&province)
-                    .and_then(|p| p.center)
-                else {
-                    continue;
-                };
-                let (cx, cy) = (center.x as f32, center.y as f32);
-                if !source_rect.contains(vec2(cx, cy)) {
-                    continue;
-                }
-                let x = rect.x + (cx - source_rect.x) / source_rect.w * rect.w;
-                let y = rect.y + (cy - source_rect.y) / source_rect.h * rect.h;
-                let ships = military
-                    .naval
-                    .task_forces
-                    .values()
-                    .filter(|f| f.base == province)
-                    .map(|f| f.ships.len())
-                    .sum::<usize>();
-                draw_rectangle(
-                    x - 10.,
-                    y - 7.,
-                    ships.gt(&0).then_some(42.).unwrap_or(27.),
-                    16.,
-                    Color::from_rgba(27, 66, 92, 235),
+        {
+            let _p = frame_profiler::phase("draw.battle_plans");
+            battle_plan_ui::draw_map(
+                world,
+                military,
+                army_view,
+                player_country,
+                source_rect,
+                rect,
+                game.paused,
+            );
+        }
+        {
+            let _p = frame_profiler::phase("draw.counters");
+            army_ui::draw_counters(
+                world,
+                military,
+                player_country,
+                army_view,
+                source_rect,
+                rect,
+                hud.blocked(mouse)
+                    || army_ui::is_over_panel(mouse, army_view)
+                    || province_inspector_bounds(
+                        selected.is_some(),
+                        construction_view.open,
+                        production_view.open,
+                        research_view.open,
+                        army_view,
+                    )
+                    .is_some_and(|r| r.contains(mouse)),
+            );
+        }
+        {
+            let _p = frame_profiler::phase("draw.map_labels");
+            // Capital cities remain visible at strategic zoom; lower-value towns appear on zoom.
+            if map.zoom >= 1.5 {
+                let label_scale = (map.zoom.sqrt() * 0.72).clamp(0.65, 1.25);
+                // Text rendering is much more expensive than map sprites, especially on mobile GPUs.
+                // Keep markers visible, but cap actual city-name labels per frame.
+                const MAX_CITY_LABELS_PER_FRAME: usize = 72;
+                let mut city_labels_drawn = 0usize;
+                let capital_set = capitals::capital_provinces(
+                    military.logistics.countries.values().map(|c| c.capital),
                 );
-                draw_ui_text(
-                    &format!(
-                        "П{}{}",
-                        condition.naval_base,
-                        if ships > 0 {
-                            format!(":{ships}")
+                for marker_index in map.city_grid.visible(source_rect) {
+                    let city = &map.city_markers[marker_index];
+                    let is_capital = capitals::is_capital(&capital_set, city.province_id);
+                    if !is_capital && map.zoom < 6.0 {
+                        continue;
+                    }
+                    if city.x < source_rect.x
+                        || city.x > source_rect.x + source_rect.w
+                        || city.y < source_rect.y
+                        || city.y > source_rect.y + source_rect.h
+                    {
+                        continue;
+                    }
+                    let x = rect.x + (city.x - source_rect.x) / source_rect.w * rect.w;
+                    let y = rect.y + (city.y - source_rect.y) / source_rect.h * rect.h;
+                    draw_circle(
+                        x,
+                        y,
+                        if is_capital { 5.0 * label_scale } else { 3.0 * label_scale },
+                        if is_capital {
+                            Color::from_rgba(253, 210, 65, 255)
                         } else {
-                            String::new()
-                        }
-                    ),
-                    x - 8.,
-                    y + 5.,
-                    10.,
-                    WHITE,
-                );
-                shown += 1;
+                            Color::from_rgba(245, 224, 168, 255)
+                        },
+                    );
+                    draw_circle_lines(
+                        x,
+                        y,
+                        4.3 * label_scale,
+                        1.0,
+                        Color::from_rgba(25, 31, 38, 255),
+                    );
+                    if (map.zoom >= 20.0 || (is_capital && map.zoom >= 3.0))
+                        && city.display_name
+                        && city_labels_drawn < MAX_CITY_LABELS_PER_FRAME
+                    {
+                        let name = city.name.trim();
+                        let size = (10.0 * label_scale).clamp(9.0, 13.0);
+                        let width_scale = size / 13.0;
+                        let text_width = city.label_width * width_scale;
+                        draw_rectangle(
+                            x + 6.0,
+                            y - size - 3.0,
+                            text_width + 7.0,
+                            size + 5.0,
+                            Color::from_rgba(15, 22, 29, 220),
+                        );
+                        draw_ui_text(name, x + 9.0, y - 2.0, size, WHITE);
+                        city_labels_drawn += 1;
+                    }
+                }
             }
-            for (&province, &level) in &military.air.bases {
-                if level == 0 || shown >= 220 {
-                    continue;
+            if map.zoom >= 3.0 {
+                let mut shown = 0usize;
+                for (&province, condition) in &military.conditions {
+                    if condition.naval_base == 0 || shown >= 110 {
+                        continue;
+                    }
+                    let Some(center) = world
+                        .geography
+                        .provinces
+                        .get(&province)
+                        .and_then(|p| p.center)
+                    else {
+                        continue;
+                    };
+                    let (cx, cy) = (center.x as f32, center.y as f32);
+                    if !source_rect.contains(vec2(cx, cy)) {
+                        continue;
+                    }
+                    let x = rect.x + (cx - source_rect.x) / source_rect.w * rect.w;
+                    let y = rect.y + (cy - source_rect.y) / source_rect.h * rect.h;
+                    let ships = military
+                        .naval
+                        .task_forces
+                        .values()
+                        .filter(|f| f.base == province)
+                        .map(|f| f.ships.len())
+                        .sum::<usize>();
+                    draw_rectangle(
+                        x - 10.,
+                        y - 7.,
+                        ships.gt(&0).then_some(42.).unwrap_or(27.),
+                        16.,
+                        Color::from_rgba(27, 66, 92, 235),
+                    );
+                    draw_ui_text(
+                        &format!(
+                            "П{}{}",
+                            condition.naval_base,
+                            if ships > 0 { format!(":{ships}") } else { String::new() }
+                        ),
+                        x - 8.,
+                        y + 5.,
+                        10.,
+                        WHITE,
+                    );
+                    shown += 1;
                 }
-                let Some(center) = world
-                    .geography
-                    .provinces
-                    .get(&province)
-                    .and_then(|p| p.center)
-                else {
-                    continue;
-                };
-                let (cx, cy) = (center.x as f32, center.y as f32);
-                if !source_rect.contains(vec2(cx, cy)) {
-                    continue;
-                }
-                let x = rect.x + (cx - source_rect.x) / source_rect.w * rect.w;
-                let y = rect.y + (cy - source_rect.y) / source_rect.h * rect.h;
-                let planes = military
-                    .air
-                    .wings
-                    .values()
-                    .filter(|w| w.base == province)
-                    .map(|w| w.planes)
-                    .sum::<u32>();
-                draw_rectangle(
-                    x + 7.,
-                    y - 19.,
-                    if planes > 0 { 50. } else { 27. },
-                    16.,
-                    Color::from_rgba(61, 71, 95, 235),
-                );
-                draw_ui_text(
-                    &format!(
-                        "А{level}{}",
-                        if planes > 0 {
-                            format!(":{planes}")
-                        } else {
-                            String::new()
-                        }
-                    ),
-                    x + 9.,
-                    y - 7.,
-                    10.,
-                    WHITE,
-                );
-                shown += 1;
             }
         }
         if map.map_mode == MapMode::Resources {
@@ -3224,6 +3183,7 @@ async fn main() {
         .as_ref()
         .copied()
         .unwrap_or(game::GameDate::START);
+    let mut loaded_scenario = scenario_choice;
     let start_session = |start_date: game::GameDate| -> Result<GameSession, String> {
         let names = load_state_names(Path::new(STATE_DIRECTORY_PATH));
         let loaded = scenario::load_at(Path::new("data/hoi4"), &names, start_date)?;
@@ -3340,6 +3300,7 @@ async fn main() {
                     match start_session(scenario_choice) {
                         Ok(fresh) => {
                             session = fresh;
+                            loaded_scenario = scenario_choice;
                             production_rules = production::ProductionRules::from_defines(
                                 &session.military.catalogue.literal_defines,
                             );
@@ -3357,46 +3318,54 @@ async fn main() {
                     }
                 }
                 if next == Screen::MapViewer {
-                    match start_session(scenario_choice) {
-                        Ok(mut fresh) => {
-                            fresh.player_country = country_choice.clone();
-                            if let Err(e) =
-                                fresh.start_campaign_scripts(&research_catalogue, &research_rules)
-                            {
-                                hud.notice = format!("Скрипты старта: {e}");
+                    let _p = frame_profiler::phase("ui.country_start");
+                    let mut start_error = None;
+                    if loaded_scenario != scenario_choice || session.player_country.is_some() {
+                        match start_session(scenario_choice) {
+                            Ok(fresh) => {
+                                session = fresh;
+                                loaded_scenario = scenario_choice;
+                                production_rules = production::ProductionRules::from_defines(
+                                    &session.military.catalogue.literal_defines,
+                                );
                             }
-                            session = fresh;
-                            production_rules = production::ProductionRules::from_defines(
-                                &session.military.catalogue.literal_defines,
-                            );
-                            drop(map.take());
+                            Err(error) => start_error = Some(error),
+                        }
+                    }
+                    if let Some(error) = start_error {
+                        load_error = error;
+                        Screen::CountrySelect
+                    } else {
+                        session.player_country = country_choice.clone();
+                        if let Err(e) =
+                            session.start_campaign_scripts(&research_catalogue, &research_rules)
+                        {
+                            hud.notice = format!("Скрипты старта: {e}");
+                        }
+                        if map.is_none() {
                             match ProvinceMap::load(&session.world) {
-                                Ok(mut loaded) => {
-                                    if let Some(tag) = country_choice.as_deref() {
-                                        loaded.focus_country(&session.world, tag);
-                                    }
+                                Ok(loaded) => {
                                     map = Some(loaded);
                                     load_error.clear();
                                 }
                                 Err(error) => load_error = error,
                             }
-                            selected = None;
-                            construction_notice.clear();
-                            construction_view = construction_ui::ConstructionView::default();
-                            production_view = production_ui::ProductionView::default();
-                            army_view = army_ui::ArmyView::default();
-                            hud = campaign_ui::Hud::default();
-                            peace_view = peace_ui::PeaceView::default();
-                            research_view = research_ui::ResearchView {
-                                notice: research_origin.clone(),
-                                ..Default::default()
-                            };
-                            Screen::MapViewer
                         }
-                        Err(error) => {
-                            load_error = error;
-                            Screen::CountrySelect
+                        if let (Some(map), Some(tag)) = (map.as_mut(), country_choice.as_deref()) {
+                            map.focus_country(&session.world, tag);
                         }
+                        selected = None;
+                        construction_notice.clear();
+                        construction_view = construction_ui::ConstructionView::default();
+                        production_view = production_ui::ProductionView::default();
+                        army_view = army_ui::ArmyView::default();
+                        hud = campaign_ui::Hud::default();
+                        peace_view = peace_ui::PeaceView::default();
+                        research_view = research_ui::ResearchView {
+                            notice: research_origin.clone(),
+                            ..Default::default()
+                        };
+                        Screen::MapViewer
                     }
                 } else {
                     next
@@ -3728,34 +3697,37 @@ async fn main() {
                 if peace_overlay_active {
                     game.paused = true;
                 }
-                let rendered_screen = draw_map_viewer(
-                    map.as_mut(),
-                    world,
-                    &load_error,
-                    &mut selected,
-                    selected_country.as_deref(),
-                    construction_queue,
-                    construction_priority,
-                    construction_order,
-                    &mut construction_notice,
-                    construction_policy,
-                    construction_law_preset,
-                    &building_rules,
-                    &mut construction_view,
-                    &mut production_view,
-                    production_state,
-                    resource_state,
-                    &production_rules,
-                    research_world,
-                    &research_catalogue,
-                    &research_rules,
-                    &mut research_view,
-                    game,
-                    &mut hud,
-                    military,
-                    peace_state,
-                    &mut army_view,
-                );
+                let rendered_screen = {
+                    let _p = frame_profiler::phase("draw.map_viewer");
+                    draw_map_viewer(
+                        map.as_mut(),
+                        world,
+                        &load_error,
+                        &mut selected,
+                        selected_country.as_deref(),
+                        construction_queue,
+                        construction_priority,
+                        construction_order,
+                        &mut construction_notice,
+                        construction_policy,
+                        construction_law_preset,
+                        &building_rules,
+                        &mut construction_view,
+                        &mut production_view,
+                        production_state,
+                        resource_state,
+                        &production_rules,
+                        research_world,
+                        &research_catalogue,
+                        &research_rules,
+                        &mut research_view,
+                        game,
+                        &mut hud,
+                        military,
+                        peace_state,
+                        &mut army_view,
+                    )
+                };
                 perf.mark("draw_map_ui");
                 focus_ui::draw(&mut hud);
                 campaign_events_ui::draw(selected_country.as_deref(), focus_campaign, &mut hud);
