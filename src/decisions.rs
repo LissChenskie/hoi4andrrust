@@ -717,6 +717,7 @@ impl GameSession {
         // so they get just those; everything else is evaluated on demand.
         // Without a player (observer, headless runs) every country is initialized in full.
         let player = self.player_country.clone();
+        let mut jobs = Vec::new();
         for t in tags {
             let full = player.as_deref().is_none_or(|p| p == t);
             if self.campaign.decisions.initialized.contains(&t)
@@ -734,44 +735,71 @@ impl GameSession {
             {
                 continue;
             }
-            // Eligibility has no rewards; evaluate the definitions in ONE journal
-            // per country and retain only true IDs plus explicit unknowns.
-            let outcome = self.campaign_transaction(cat, rules, |j| {
+            jobs.push((t, full));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        // `Journal::new` only borrows the session and every country's eligibility is
+        // independent. Evaluate the countries on several threads, then merge their
+        // decision caches in country order so thread count cannot change the result.
+        let session: &GameSession = self;
+        let mut outcomes: Vec<_> = jobs
+            .into_iter()
+            .map(|(tag, full)| (tag, full, None))
+            .collect();
+        hoi4_mobile::parallel::for_each_mut_with(
+            hoi4_mobile::parallel::thread_budget(),
+            &mut outcomes,
+            |(tag, full, out)| {
+                let mut j = Journal::new(session, cat, rules);
                 for (id, record) in cat.scripts.decisions.iter() {
-                    if !full && pdx::atom(&record.raw, "days_mission_timeout").is_none() {
+                    if !*full && pdx::atom(&record.raw, "days_mission_timeout").is_none() {
                         continue;
                     }
                     j.budget = STEPS;
-                    if let Err(e) = j.decision_allowed(&t, id) {
+                    if let Err(e) = j.decision_allowed(tag, id) {
                         j.state
                             .to_mut()
                             .decisions
                             .allowed_errors
-                            .entry(t.clone())
+                            .entry(tag.clone())
                             .or_default()
                             .insert(id.clone(), e);
                     }
                 }
                 let state = &mut j.state.to_mut().decisions;
-                if let Some(allowed) = state.allowed.get_mut(&t) {
-                    allowed.retain(|_, value| *value);
-                }
-                if full {
-                    state.initialized.insert(t.clone());
-                } else {
-                    state.missions_initialized.insert(t.clone());
-                }
-                Ok(())
-            });
-            match outcome {
-                Ok(()) => {
-                    self.decisions_init_failed.remove(&t);
-                }
-                Err(e) => {
-                    self.decisions_init_failed
-                        .insert(t.clone(), (self.clock.elapsed_hours, e));
-                }
+                let allowed = state
+                    .allowed
+                    .get_mut(tag)
+                    .map(|values| {
+                        values.retain(|_, value| *value);
+                        values.clone()
+                    })
+                    .unwrap_or_default();
+                let errors = state.allowed_errors.get(tag).cloned().unwrap_or_default();
+                *out = Some((allowed, errors));
+            },
+        );
+        for (tag, full, result) in outcomes {
+            let (allowed, errors) = result.expect("every country is initialized exactly once");
+            let state = &mut self.campaign.decisions;
+            if !allowed.is_empty() {
+                state.allowed.entry(tag.clone()).or_default().extend(allowed);
             }
+            if !errors.is_empty() {
+                state
+                    .allowed_errors
+                    .entry(tag.clone())
+                    .or_default()
+                    .extend(errors);
+            }
+            if full {
+                state.initialized.insert(tag.clone());
+            } else {
+                state.missions_initialized.insert(tag.clone());
+            }
+            self.decisions_init_failed.remove(&tag);
         }
     }
     pub fn tick_decisions(&mut self, cat: &ResearchCatalogue, rules: &ResearchRules) {
@@ -1355,6 +1383,30 @@ mod tests {
         cat.scripts.decisions.clear();
         tick(&mut s, &cat, 72);
         assert!(s.campaign.decisions.failures["A"]["d"].contains("Missing decision"));
+    }
+    #[test]
+    fn parallel_initialization_matches_single_thread() {
+        let raw = "a={allowed={always=yes} days_mission_timeout=2} b={allowed={always=no}} c={allowed={has_country_flag=nope}}";
+        let make = || {
+            let (mut s, cat) = fixture(raw);
+            s.research
+                .country_mut("B", 0, &Default::default())
+                .context
+                .tag = "B".into();
+            (s, cat)
+        };
+        let (mut a, cat_a) = make();
+        let (mut b, cat_b) = make();
+        hoi4_mobile::parallel::set_thread_override(Some(1));
+        a.initialize_decisions(&cat_a, &Default::default());
+        hoi4_mobile::parallel::set_thread_override(Some(4));
+        b.initialize_decisions(&cat_b, &Default::default());
+        hoi4_mobile::parallel::set_thread_override(None);
+        assert_eq!(a.campaign.decisions.allowed, b.campaign.decisions.allowed);
+        assert_eq!(a.campaign.decisions.allowed_errors, b.campaign.decisions.allowed_errors);
+        assert_eq!(a.campaign.decisions.initialized, b.campaign.decisions.initialized);
+        assert_eq!(a.campaign.decisions.missions_initialized, b.campaign.decisions.missions_initialized);
+        assert!(!a.campaign.decisions.allowed.is_empty());
     }
 }
 

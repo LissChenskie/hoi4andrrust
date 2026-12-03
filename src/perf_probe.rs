@@ -359,6 +359,81 @@ pub fn report_all() {
     });
 }
 
+/// Measure the real per-country logistics solve at 1 vs N threads. Forces a
+/// rebuild every hour so the cost of `rebuild()` is isolated from hourly upkeep.
+#[test]
+#[ignore]
+fn perf_probe_logistics_rebuild() {
+    use crate::logistics::{CountryLogistics, LogisticsState, RailSegment};
+    use crate::map_graph::MapGraph;
+    use crate::warfare::Warfare;
+    let (width, height) = (100u32, 60u32);
+    let mut rgba = Vec::new();
+    let mut csv = String::new();
+    for id in 1..=width * height {
+        let (r, g) = ((id % 256) as u8, (id / 256) as u8);
+        rgba.extend([r, g, 7, 255]);
+        csv.push_str(&format!("{id};{r};{g};7;land;false;plains;1\n"));
+    }
+    let graph = MapGraph::from_rgba(width, height, &rgba, &csv, false).unwrap();
+    let mut membership = HashMap::new();
+    let mut owners = HashMap::new();
+    for id in 1..=width * height {
+        let state = (id - 1) / 4 + 1;
+        membership.insert(id, state);
+        owners.insert(state, format!("C{}", state % 84));
+    }
+    let mut world = World::from_map_data(&membership, &owners, &HashMap::new(), &HashMap::new(), &HashMap::new());
+    world.geography = graph;
+    let catalogue = crate::military_model::tests::catalogue();
+    let mut war = Warfare::new(catalogue);
+    let mut next = 1u64;
+    for (province, tag) in owners.iter().take(1500) {
+        let mut d = crate::military_model::tests::division(next, tag, *province);
+        d.derived.stats.supply = 24.;
+        d.derived.stats.fuel = 24.;
+        war.divisions.insert(next, d);
+        next += 1;
+    }
+    let mut logistics = LogisticsState::default();
+    logistics.enabled = true;
+    logistics.rules.network_interval = 1;
+    let mut capitals = HashMap::new();
+    for (province, state) in membership.iter() {
+        if let Some(tag) = owners.get(state) {
+            capitals.entry(tag.clone()).or_insert(*province);
+        }
+    }
+    for province in 1..=width * height {
+        war.conditions.entry(province).or_default().supply_node = true;
+    }
+    for tag in owners.values() {
+        logistics.countries.entry(tag.clone()).or_insert_with(|| CountryLogistics {
+            capital: capitals.get(tag).copied(),
+            convoys: 50,
+            ..Default::default()
+        });
+    }
+    for id in 1..width * height {
+        if id % width != 0 {
+            logistics.rails.push(RailSegment { from: id, to: id + 1, level: 5 });
+        }
+    }
+    for threads in [1, 2, 4, 8] {
+        hoi4_mobile::parallel::set_thread_override(Some(threads));
+        let start = Instant::now();
+        let rounds = 6u64;
+        for hour in 0..rounds {
+            logistics.network_key = None;
+            logistics.tick(&mut war, &world, hour);
+        }
+        println!("{threads} threads: {:.2} ms per forced rebuild ({} countries, {} divisions)",
+            start.elapsed().as_secs_f64() * 1000.0 / rounds as f64,
+            logistics.countries.len(), war.divisions.len());
+    }
+    hoi4_mobile::parallel::set_thread_override(None);
+}
+
 /// The whole simulation, run with 1 thread and with 4, must end in an identical
 /// state (research and campaign). Real scripts; needs HOI4_DATA. 9 days include
 /// the weekly parallel AI research pass.

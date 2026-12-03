@@ -256,6 +256,297 @@ fn reachable(w: &Warfare, world: &World, tag: &str, start: u32, hops: u32) -> BT
     }
     seen
 }
+/// Read-only inputs shared by every country's independent network solve.
+struct NetworkInputs<'a> {
+    rules: &'a LogisticsRules,
+    rails: &'a [RailSegment],
+    blocked_sea: &'a BTreeSet<u32>,
+    motorized_hubs: &'a BTreeSet<u32>,
+    reinforcement_requests: &'a BTreeMap<u64, f64>,
+    division_state: &'a BTreeMap<u64, DivisionLogistics>,
+    countries: &'a BTreeMap<String, CountryLogistics>,
+}
+impl NetworkInputs<'_> {
+    fn dispatch_parts(&self, d: &crate::military_model::Division) -> (f64, f64) {
+        let demand = supply_demand(d);
+        let supply_cap = demand / 24. * self.rules.supply_reserve_hours;
+        let fuel_cap = d.derived.stats.fuel.max(0.) / 24. * self.rules.fuel_reserve_hours;
+        let state = self.division_state.get(&d.id);
+        let supply = state.map_or(supply_cap * d.supply_fraction.clamp(0., 1.), |s| s.supply);
+        let fuel = state.map_or(fuel_cap * d.fuel_fraction.clamp(0., 1.), |s| s.fuel);
+        let active = d.battle.is_some()
+            || d.destination.is_some()
+            || matches!(d.order, DivisionOrder::Train { .. });
+        let burn = d.derived.stats.fuel.max(0.)
+            * if active { 1. } else { self.rules.idle_fuel_factor };
+        (
+            demand + (supply_cap - supply).max(0.) * 24. / self.rules.supply_reserve_hours.max(1.),
+            if self.countries.get(&d.country).is_some_and(|c| c.fuel > 1e-9) {
+                burn + (fuel_cap - fuel).max(0.) * 24. / self.rules.fuel_reserve_hours.max(1.)
+            } else {
+                0.
+            },
+        )
+    }
+    fn dispatch_demand(&self, d: &crate::military_model::Division) -> f64 {
+        let (supply, fuel) = self.dispatch_parts(d);
+        supply
+            + fuel * self.rules.fuel_transport_weight
+            + self.reinforcement_requests.get(&d.id).copied().unwrap_or(0.)
+    }
+}
+
+/// Solve one country's flow network. No shared mutable state: results are
+/// merged by `rebuild` in country order, so the thread count cannot affect them.
+fn rebuild_country(
+    w: &Warfare,
+    world: &World,
+    inputs: &NetworkInputs<'_>,
+    tag: &str,
+) -> (BTreeMap<u64, f64>, BTreeSet<u32>) {
+    let mut delivery = BTreeMap::new();
+    let mut serviced = BTreeSet::new();
+    let country = &inputs.countries[tag];
+    let Some(capital) = country.capital.filter(|&p| controlled(w, world, tag, p)) else {
+        return (delivery, serviced);
+    };
+    let units: Vec<_> = w
+        .divisions
+        .values()
+        .filter(|d| !d.destroyed && d.country == *tag)
+        .collect();
+    let mut flow = Flow::new(2);
+    let (source, sink) = (0, 1);
+    let mut nodes = BTreeMap::new();
+    // Only actual rail endpoints and hubs need transport nodes.
+    nodes.insert(capital, flow.node());
+    for (&p, c) in &w.conditions {
+        if (c.supply_node || c.naval_base > 0) && controlled(w, world, tag, p) {
+            nodes.entry(p).or_insert_with(|| flow.node());
+        }
+    }
+    for e in inputs.rails {
+        if controlled(w, world, tag, e.from) && controlled(w, world, tag, e.to) {
+            for p in [e.from, e.to] {
+                nodes.entry(p).or_insert_with(|| flow.node());
+            }
+            let cap = inputs.rules.rail_capacity_per_level * f64::from(e.level);
+            flow.add(nodes[&e.from], nodes[&e.to], cap);
+            flow.add(nodes[&e.to], nodes[&e.from], cap);
+        }
+    }
+    flow.add(source, nodes[&capital], inputs.rules.capital_capacity);
+    // Ports connect only through physically connected, unblocked sea provinces.
+    let ports: Vec<_> = nodes
+        .keys()
+        .copied()
+        .filter(|p| w.conditions.get(p).is_some_and(|c| c.naval_base > 0))
+        .collect();
+    let mut sea_component = BTreeMap::new();
+    let mut component = 0usize;
+    for &port in &ports {
+        for e in world.geography.connections_from(port) {
+            if e.kind == CrossingKind::Impassable
+                || sea_component.contains_key(&e.to)
+                || inputs.blocked_sea.contains(&e.to)
+                || !world
+                    .geography
+                    .provinces
+                    .get(&e.to)
+                    .is_some_and(|p| p.definition.kind == ProvinceKind::Sea)
+            {
+                continue;
+            }
+            component += 1;
+            let mut q = VecDeque::from([e.to]);
+            sea_component.insert(e.to, component);
+            while let Some(p) = q.pop_front() {
+                for edge in world.geography.connections_from(p) {
+                    if edge.kind != CrossingKind::Impassable
+                        && !inputs.blocked_sea.contains(&edge.to)
+                        && !sea_component.contains_key(&edge.to)
+                        && world
+                            .geography
+                            .provinces
+                            .get(&edge.to)
+                            .is_some_and(|p| p.definition.kind == ProvinceKind::Sea)
+                    {
+                        sea_component.insert(edge.to, component);
+                        q.push_back(edge.to);
+                    }
+                }
+            }
+        }
+    }
+    // One shared convoy pool, partitioned across sea basins (no cross-basin teleportation).
+    let mut basins = BTreeMap::<usize, Vec<u32>>::new();
+    for p in ports {
+        let cs: BTreeSet<_> = world
+            .geography
+            .connections_from(p)
+            .iter()
+            .filter_map(|e| sea_component.get(&e.to).copied())
+            .collect();
+        for c in cs {
+            basins.entry(c).or_default().push(p);
+        }
+    }
+    let count = basins.len().max(1) as f64;
+    for ps in basins.values() {
+        let a = flow.node();
+        let b = flow.node();
+        flow.add(
+            a,
+            b,
+            country.convoys.saturating_sub(
+                country
+                    .trade_convoys_committed
+                    .saturating_add(country.transport_convoys_committed),
+            ) as f64
+                * inputs.rules.supply_per_convoy
+                / count,
+        );
+        for &p in ps {
+            let cap =
+                f64::from(w.conditions[&p].naval_base) * inputs.rules.port_capacity_per_level;
+            flow.add(nodes[&p], a, cap);
+            flow.add(b, nodes[&p], cap);
+        }
+    }
+    let mut sinks = Vec::new();
+    for d in &units {
+        let n = flow.node();
+        let demand = inputs.dispatch_demand(d);
+        let edge = flow.add(n, sink, demand);
+        sinks.push((d.id, n, edge, demand));
+    }
+    let mut truck_budget = country.truck_count();
+    let mut hub_ranges = BTreeMap::new();
+    for (&p, &n) in &nodes {
+        let c = w.conditions.get(&p);
+        if p != capital && !c.is_some_and(|c| c.supply_node || c.naval_base > 0) {
+            continue;
+        }
+        let motor =
+            inputs.motorized_hubs.contains(&p) && truck_budget >= inputs.rules.trucks_per_hub;
+        if motor {
+            truck_budget -= inputs.rules.trucks_per_hub;
+        }
+        let range = inputs.rules.last_mile_hops
+            + if motor {
+                inputs.rules.motorized_extra_hops
+            } else {
+                0
+            };
+        hub_ranges.insert(p, range);
+        let reach = reachable(w, world, tag, p, range);
+        let hub = flow.node();
+        flow.add(n, hub, inputs.rules.hub_capacity);
+        for (i, d) in units.iter().enumerate() {
+            if let Some(&distance) = reach.get(&d.province) {
+                let infra = world
+                    .provinces
+                    .get(&d.province)
+                    .and_then(|p| p.state_id)
+                    .and_then(|s| world.states.get(&s))
+                    .map_or(0, |s| s.economy.infrastructure);
+                let efficiency =
+                    (1. + f64::from(infra) * 0.1) / (1. + f64::from(distance) * 0.25);
+                flow.add(
+                    hub,
+                    sinks[i].1,
+                    inputs.dispatch_demand(d) * efficiency.min(1.),
+                );
+            }
+        }
+    }
+    let mut seen = BTreeSet::from([source]);
+    let mut q = VecDeque::from([source]);
+    while let Some(n) = q.pop_front() {
+        for &(to, _, cap) in &flow.edges[n] {
+            if cap > 1e-8 && seen.insert(to) {
+                q.push_back(to);
+            }
+        }
+    }
+    for (&p, &n) in &nodes {
+        if seen.contains(&n)
+            && (p == capital
+                || w.conditions
+                    .get(&p)
+                    .is_some_and(|c| c.supply_node || c.naval_base > 0))
+        {
+            for province in reachable(
+                w,
+                world,
+                tag,
+                p,
+                hub_ranges
+                    .get(&p)
+                    .copied()
+                    .unwrap_or(inputs.rules.last_mile_hops),
+            )
+            .keys()
+            {
+                serviced.insert(*province);
+            }
+        }
+    }
+    if sinks.is_empty() {
+        return (delivery, serviced);
+    }
+    // Max-min proportional floor: find the largest shared satisfaction
+    // fraction feasible for every reachable unit, then use leftover capacity.
+    // This prevents low IDs from consuming all of a narrow rail bottleneck.
+    let baseline = flow.clone();
+    flow.solve(source, sink);
+    let maximum = sinks
+        .iter()
+        .map(|&(_, n, e, d)| d - flow.edges[n][e].2)
+        .sum::<f64>();
+    let reachable_demand = sinks
+        .iter()
+        .filter(|(_, n, _, _)| seen.contains(n))
+        .map(|s| s.3)
+        .sum::<f64>();
+    let mut high = (maximum / reachable_demand.max(1e-9)).min(1.);
+    let mut low = 0.;
+    let mut best = baseline.clone();
+    for &(_, n, e, _) in &sinks {
+        best.edges[n][e].2 = 0.;
+    }
+    for _ in 0..12 {
+        let ratio = (low + high) * 0.5;
+        let mut trial = baseline.clone();
+        let mut required = 0.;
+        for &(_, n, e, d) in &sinks {
+            let cap = if seen.contains(&n) { d * ratio } else { 0. };
+            trial.edges[n][e].2 = cap;
+            required += cap;
+        }
+        trial.solve(source, sink);
+        let remainder = sinks
+            .iter()
+            .map(|&(_, n, e, _)| trial.edges[n][e].2)
+            .sum::<f64>();
+        if remainder <= required.max(1.) * 1e-8 {
+            low = ratio;
+            best = trial;
+        } else {
+            high = ratio;
+        }
+    }
+    flow = best;
+    for &(_, n, e, d) in &sinks {
+        flow.edges[n][e].2 += d - if seen.contains(&n) { d * low } else { 0. };
+    }
+    flow.solve(source, sink);
+    for (id, n, e, demand) in sinks {
+        delivery
+            .insert(id, (demand - flow.edges[n][e].2).clamp(0., demand));
+    }
+    (delivery, serviced)
+}
 impl LogisticsState {
     /// Shared physical convoy pool; free hulls remain for supply shipping.
     pub fn set_trade_convoys(&mut self, tag: &str, committed: u64) {
@@ -448,16 +739,6 @@ impl LogisticsState {
             },
         )
     }
-    fn dispatch_demand(&self, d: &crate::military_model::Division) -> f64 {
-        let (supply, fuel) = self.dispatch_parts(d);
-        supply
-            + fuel * self.rules.fuel_transport_weight
-            + self
-                .reinforcement_requests
-                .get(&d.id)
-                .copied()
-                .unwrap_or(0.)
-    }
     /// Reserve throughput only for equipment or personnel that can really be dispatched.
     /// This is separate from the daily stockpile transaction: no goods are created here.
     pub fn prepare_reinforcements(
@@ -575,246 +856,34 @@ impl LogisticsState {
     }
 
     fn rebuild(&mut self, w: &Warfare, world: &World) {
+        let inputs = NetworkInputs {
+            rules: &self.rules,
+            rails: &self.rails,
+            blocked_sea: &self.blocked_sea,
+            motorized_hubs: &self.motorized_hubs,
+            reinforcement_requests: &self.reinforcement_requests,
+            division_state: &self.divisions,
+            countries: &self.countries,
+        };
+        let mut jobs: Vec<(&String, Option<(BTreeMap<u64, f64>, BTreeSet<u32>)>)> = self
+            .countries
+            .keys()
+            .map(|tag| (tag, None))
+            .collect();
+        hoi4_mobile::parallel::for_each_mut_with(
+            hoi4_mobile::parallel::thread_budget(),
+            &mut jobs,
+            |(tag, out)| {
+                *out = Some(rebuild_country(w, world, &inputs, tag));
+            },
+        );
         self.delivery.clear();
         self.serviced.clear();
-        for (tag, country) in &self.countries {
-            let Some(capital) = country.capital.filter(|&p| controlled(w, world, tag, p)) else {
-                continue;
-            };
-            let units: Vec<_> = w
-                .divisions
-                .values()
-                .filter(|d| !d.destroyed && d.country == *tag)
-                .collect();
-            let mut flow = Flow::new(2);
-            let (source, sink) = (0, 1);
-            let mut nodes = BTreeMap::new();
-            // Only actual rail endpoints and hubs need transport nodes.
-            nodes.insert(capital, flow.node());
-            for (&p, c) in &w.conditions {
-                if (c.supply_node || c.naval_base > 0) && controlled(w, world, tag, p) {
-                    nodes.entry(p).or_insert_with(|| flow.node());
-                }
-            }
-            for e in &self.rails {
-                if controlled(w, world, tag, e.from) && controlled(w, world, tag, e.to) {
-                    for p in [e.from, e.to] {
-                        nodes.entry(p).or_insert_with(|| flow.node());
-                    }
-                    let cap = self.rules.rail_capacity_per_level * f64::from(e.level);
-                    flow.add(nodes[&e.from], nodes[&e.to], cap);
-                    flow.add(nodes[&e.to], nodes[&e.from], cap);
-                }
-            }
-            flow.add(source, nodes[&capital], self.rules.capital_capacity);
-            // Ports connect only through physically connected, unblocked sea provinces.
-            let ports: Vec<_> = nodes
-                .keys()
-                .copied()
-                .filter(|p| w.conditions.get(p).is_some_and(|c| c.naval_base > 0))
-                .collect();
-            let mut sea_component = BTreeMap::new();
-            let mut component = 0usize;
-            for &port in &ports {
-                for e in world.geography.connections_from(port) {
-                    if e.kind == CrossingKind::Impassable
-                        || sea_component.contains_key(&e.to)
-                        || self.blocked_sea.contains(&e.to)
-                        || !world
-                            .geography
-                            .provinces
-                            .get(&e.to)
-                            .is_some_and(|p| p.definition.kind == ProvinceKind::Sea)
-                    {
-                        continue;
-                    }
-                    component += 1;
-                    let mut q = VecDeque::from([e.to]);
-                    sea_component.insert(e.to, component);
-                    while let Some(p) = q.pop_front() {
-                        for edge in world.geography.connections_from(p) {
-                            if edge.kind != CrossingKind::Impassable
-                                && !self.blocked_sea.contains(&edge.to)
-                                && !sea_component.contains_key(&edge.to)
-                                && world
-                                    .geography
-                                    .provinces
-                                    .get(&edge.to)
-                                    .is_some_and(|p| p.definition.kind == ProvinceKind::Sea)
-                            {
-                                sea_component.insert(edge.to, component);
-                                q.push_back(edge.to);
-                            }
-                        }
-                    }
-                }
-            }
-            // One shared convoy pool, partitioned across sea basins (no cross-basin teleportation).
-            let mut basins = BTreeMap::<usize, Vec<u32>>::new();
-            for p in ports {
-                let cs: BTreeSet<_> = world
-                    .geography
-                    .connections_from(p)
-                    .iter()
-                    .filter_map(|e| sea_component.get(&e.to).copied())
-                    .collect();
-                for c in cs {
-                    basins.entry(c).or_default().push(p);
-                }
-            }
-            let count = basins.len().max(1) as f64;
-            for ps in basins.values() {
-                let a = flow.node();
-                let b = flow.node();
-                flow.add(
-                    a,
-                    b,
-                    country.convoys.saturating_sub(
-                        country
-                            .trade_convoys_committed
-                            .saturating_add(country.transport_convoys_committed),
-                    ) as f64
-                        * self.rules.supply_per_convoy
-                        / count,
-                );
-                for &p in ps {
-                    let cap =
-                        f64::from(w.conditions[&p].naval_base) * self.rules.port_capacity_per_level;
-                    flow.add(nodes[&p], a, cap);
-                    flow.add(b, nodes[&p], cap);
-                }
-            }
-            let mut sinks = Vec::new();
-            for d in &units {
-                let n = flow.node();
-                let demand = self.dispatch_demand(d);
-                let edge = flow.add(n, sink, demand);
-                sinks.push((d.id, n, edge, demand));
-            }
-            let mut truck_budget = country.truck_count();
-            let mut hub_ranges = BTreeMap::new();
-            for (&p, &n) in &nodes {
-                let c = w.conditions.get(&p);
-                if p != capital && !c.is_some_and(|c| c.supply_node || c.naval_base > 0) {
-                    continue;
-                }
-                let motor =
-                    self.motorized_hubs.contains(&p) && truck_budget >= self.rules.trucks_per_hub;
-                if motor {
-                    truck_budget -= self.rules.trucks_per_hub;
-                }
-                let range = self.rules.last_mile_hops
-                    + if motor {
-                        self.rules.motorized_extra_hops
-                    } else {
-                        0
-                    };
-                hub_ranges.insert(p, range);
-                let reach = reachable(w, world, tag, p, range);
-                let hub = flow.node();
-                flow.add(n, hub, self.rules.hub_capacity);
-                for (i, d) in units.iter().enumerate() {
-                    if let Some(&distance) = reach.get(&d.province) {
-                        let infra = world
-                            .provinces
-                            .get(&d.province)
-                            .and_then(|p| p.state_id)
-                            .and_then(|s| world.states.get(&s))
-                            .map_or(0, |s| s.economy.infrastructure);
-                        let efficiency =
-                            (1. + f64::from(infra) * 0.1) / (1. + f64::from(distance) * 0.25);
-                        flow.add(
-                            hub,
-                            sinks[i].1,
-                            self.dispatch_demand(d) * efficiency.min(1.),
-                        );
-                    }
-                }
-            }
-            let mut seen = BTreeSet::from([source]);
-            let mut q = VecDeque::from([source]);
-            while let Some(n) = q.pop_front() {
-                for &(to, _, cap) in &flow.edges[n] {
-                    if cap > 1e-8 && seen.insert(to) {
-                        q.push_back(to);
-                    }
-                }
-            }
-            for (&p, &n) in &nodes {
-                if seen.contains(&n)
-                    && (p == capital
-                        || w.conditions
-                            .get(&p)
-                            .is_some_and(|c| c.supply_node || c.naval_base > 0))
-                {
-                    for province in reachable(
-                        w,
-                        world,
-                        tag,
-                        p,
-                        hub_ranges
-                            .get(&p)
-                            .copied()
-                            .unwrap_or(self.rules.last_mile_hops),
-                    )
-                    .keys()
-                    {
-                        self.serviced.insert((tag.clone(), *province));
-                    }
-                }
-            }
-            if sinks.is_empty() {
-                continue;
-            }
-            // Max-min proportional floor: find the largest shared satisfaction
-            // fraction feasible for every reachable unit, then use leftover capacity.
-            // This prevents low IDs from consuming all of a narrow rail bottleneck.
-            let baseline = flow.clone();
-            flow.solve(source, sink);
-            let maximum = sinks
-                .iter()
-                .map(|&(_, n, e, d)| d - flow.edges[n][e].2)
-                .sum::<f64>();
-            let reachable_demand = sinks
-                .iter()
-                .filter(|(_, n, _, _)| seen.contains(n))
-                .map(|s| s.3)
-                .sum::<f64>();
-            let mut high = (maximum / reachable_demand.max(1e-9)).min(1.);
-            let mut low = 0.;
-            let mut best = baseline.clone();
-            for &(_, n, e, _) in &sinks {
-                best.edges[n][e].2 = 0.;
-            }
-            for _ in 0..12 {
-                let ratio = (low + high) * 0.5;
-                let mut trial = baseline.clone();
-                let mut required = 0.;
-                for &(_, n, e, d) in &sinks {
-                    let cap = if seen.contains(&n) { d * ratio } else { 0. };
-                    trial.edges[n][e].2 = cap;
-                    required += cap;
-                }
-                trial.solve(source, sink);
-                let remainder = sinks
-                    .iter()
-                    .map(|&(_, n, e, _)| trial.edges[n][e].2)
-                    .sum::<f64>();
-                if remainder <= required.max(1.) * 1e-8 {
-                    low = ratio;
-                    best = trial;
-                } else {
-                    high = ratio;
-                }
-            }
-            flow = best;
-            for &(_, n, e, d) in &sinks {
-                flow.edges[n][e].2 += d - if seen.contains(&n) { d * low } else { 0. };
-            }
-            flow.solve(source, sink);
-            for (id, n, e, demand) in sinks {
-                self.delivery
-                    .insert(id, (demand - flow.edges[n][e].2).clamp(0., demand));
+        for (tag, result) in jobs {
+            let (delivered, reachable) = result.expect("every country is solved exactly once");
+            self.delivery.extend(delivered);
+            for province in reachable {
+                self.serviced.insert((tag.clone(), province));
             }
         }
     }
@@ -1180,5 +1249,41 @@ mod integration_regressions {
         world.set_province_controller(1, Some("A"));
         logistics.tick(&mut warfare, &world, 4);
         assert_eq!(logistics.countries["A"].fuel_capacity, 200.);
+    }
+    #[test]
+    fn parallel_network_rebuild_matches_single_thread() {
+        let make = || {
+            let world = crate::warfare::tests::world();
+            let mut w = Warfare::default();
+            let mut logistics = LogisticsState::default();
+            logistics.enabled = true;
+            logistics.rules.network_interval = 1;
+            for (i, tag) in ["A", "B"].into_iter().enumerate() {
+                w.countries.insert(tag.into(), Default::default());
+                logistics.countries.insert(
+                    tag.into(),
+                    CountryLogistics {
+                        capital: Some(1),
+                        convoys: 20,
+                        ..Default::default()
+                    },
+                );
+                let mut d = crate::military_model::tests::division(i as u64 + 1, tag, 1);
+                d.derived.stats.supply = 8.;
+                d.derived.stats.fuel = 8.;
+                w.divisions.insert(d.id, d);
+            }
+            (world, w, logistics)
+        };
+        let (world_a, mut w_a, mut a) = make();
+        let (world_b, mut w_b, mut b) = make();
+        hoi4_mobile::parallel::set_thread_override(Some(1));
+        a.tick(&mut w_a, &world_a, 1);
+        hoi4_mobile::parallel::set_thread_override(Some(4));
+        b.tick(&mut w_b, &world_b, 1);
+        hoi4_mobile::parallel::set_thread_override(None);
+        assert_eq!(a.delivery, b.delivery);
+        assert_eq!(a.serviced, b.serviced);
+        assert!(!a.delivery.is_empty(), "the solve must actually run");
     }
 }
