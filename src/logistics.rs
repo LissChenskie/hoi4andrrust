@@ -260,11 +260,51 @@ fn reachable(w: &Warfare, world: &World, tag: &str, start: u32, hops: u32) -> BT
 struct NetworkInputs<'a> {
     rules: &'a LogisticsRules,
     rails: &'a [RailSegment],
-    blocked_sea: &'a BTreeSet<u32>,
+    sea_components: &'a BTreeMap<u32, usize>,
     motorized_hubs: &'a BTreeSet<u32>,
     reinforcement_requests: &'a BTreeMap<u64, f64>,
     division_state: &'a BTreeMap<u64, DivisionLogistics>,
     countries: &'a BTreeMap<String, CountryLogistics>,
+}
+
+/// Sea connectivity does not depend on the country being solved. Group every
+/// unblocked sea province once per network rebuild instead of running the same
+/// graph search inside each country.
+fn sea_components(world: &World, blocked: &BTreeSet<u32>) -> BTreeMap<u32, usize> {
+    let mut components = BTreeMap::new();
+    let mut component = 0usize;
+    for &province in world.geography.provinces.keys() {
+        if blocked.contains(&province)
+            || components.contains_key(&province)
+            || !world
+                .geography
+                .provinces
+                .get(&province)
+                .is_some_and(|p| p.definition.kind == ProvinceKind::Sea)
+        {
+            continue;
+        }
+        component += 1;
+        let mut q = VecDeque::from([province]);
+        components.insert(province, component);
+        while let Some(p) = q.pop_front() {
+            for edge in world.geography.connections_from(p) {
+                if edge.kind != CrossingKind::Impassable
+                    && !blocked.contains(&edge.to)
+                    && !components.contains_key(&edge.to)
+                    && world
+                        .geography
+                        .provinces
+                        .get(&edge.to)
+                        .is_some_and(|p| p.definition.kind == ProvinceKind::Sea)
+                {
+                    components.insert(edge.to, component);
+                    q.push_back(edge.to);
+                }
+            }
+        }
+    }
+    components
 }
 impl NetworkInputs<'_> {
     fn dispatch_parts(&self, d: &crate::military_model::Division) -> (f64, f64) {
@@ -342,42 +382,6 @@ fn rebuild_country(
         .copied()
         .filter(|p| w.conditions.get(p).is_some_and(|c| c.naval_base > 0))
         .collect();
-    let mut sea_component = BTreeMap::new();
-    let mut component = 0usize;
-    for &port in &ports {
-        for e in world.geography.connections_from(port) {
-            if e.kind == CrossingKind::Impassable
-                || sea_component.contains_key(&e.to)
-                || inputs.blocked_sea.contains(&e.to)
-                || !world
-                    .geography
-                    .provinces
-                    .get(&e.to)
-                    .is_some_and(|p| p.definition.kind == ProvinceKind::Sea)
-            {
-                continue;
-            }
-            component += 1;
-            let mut q = VecDeque::from([e.to]);
-            sea_component.insert(e.to, component);
-            while let Some(p) = q.pop_front() {
-                for edge in world.geography.connections_from(p) {
-                    if edge.kind != CrossingKind::Impassable
-                        && !inputs.blocked_sea.contains(&edge.to)
-                        && !sea_component.contains_key(&edge.to)
-                        && world
-                            .geography
-                            .provinces
-                            .get(&edge.to)
-                            .is_some_and(|p| p.definition.kind == ProvinceKind::Sea)
-                    {
-                        sea_component.insert(edge.to, component);
-                        q.push_back(edge.to);
-                    }
-                }
-            }
-        }
-    }
     // One shared convoy pool, partitioned across sea basins (no cross-basin teleportation).
     let mut basins = BTreeMap::<usize, Vec<u32>>::new();
     for p in ports {
@@ -385,7 +389,8 @@ fn rebuild_country(
             .geography
             .connections_from(p)
             .iter()
-            .filter_map(|e| sea_component.get(&e.to).copied())
+            .filter(|e| e.kind != CrossingKind::Impassable)
+            .filter_map(|e| inputs.sea_components.get(&e.to).copied())
             .collect();
         for c in cs {
             basins.entry(c).or_default().push(p);
@@ -452,11 +457,7 @@ fn rebuild_country(
                     .map_or(0, |s| s.economy.infrastructure);
                 let efficiency =
                     (1. + f64::from(infra) * 0.1) / (1. + f64::from(distance) * 0.25);
-                flow.add(
-                    hub,
-                    sinks[i].1,
-                    inputs.dispatch_demand(d) * efficiency.min(1.),
-                );
+                flow.add(hub, sinks[i].1, sinks[i].3 * efficiency.min(1.));
             }
         }
     }
@@ -856,10 +857,11 @@ impl LogisticsState {
     }
 
     fn rebuild(&mut self, w: &Warfare, world: &World) {
+        let sea_components = sea_components(world, &self.blocked_sea);
         let inputs = NetworkInputs {
             rules: &self.rules,
             rails: &self.rails,
-            blocked_sea: &self.blocked_sea,
+            sea_components: &sea_components,
             motorized_hubs: &self.motorized_hubs,
             reinforcement_requests: &self.reinforcement_requests,
             division_state: &self.divisions,
@@ -1162,7 +1164,6 @@ mod integration_regressions {
     use crate::military_model::EquipmentDefinition;
     use crate::production::ProductionState;
     use crate::state::StateEconomy;
-    use std::collections::HashMap;
 
     #[test]
     fn motorization_reserves_only_real_trucks_and_returns_them_when_disabled() {
