@@ -95,15 +95,19 @@ The APK needs a shared-library target and the Android build tools:
 3. Package a NativeActivity (or GameActivity) project that loads the `.so` and
    declares `android.app.lib_name`. Vulkan needs no Java-side GL setup, but the
    manifest must not request a GLES-only configuration.
-4. Push the local `data/hoi4` files to the device (the current loader still uses
-   relative paths) or add an asset-extraction step, then install and run:
+4. Push the local `data/hoi4` files to the device. The Android entry point sets
+   the working directory to the app's external files directory, so a debuggable
+   build can load them directly:
 
    ```powershell
+   adb push data /sdcard/Android/data/<package>/files/data
    adb install -r target\android\hoi4-mobile.apk
    adb logcat -s hoi4-mobile RustStdoutStderr
    ```
 
-   The first frame should log the Vulkan adapter, e.g. `Mali-G72 MP3`.
+   For a distributable APK, extract the same files from the APK assets on first
+   run instead. The first frame should log the Vulkan adapter, e.g.
+   `Mali-G72 MP3`.
 
 ### Mali G72 MP3 checks
 

@@ -202,6 +202,27 @@ pub fn android_data_dir() -> Option<std::path::PathBuf> {
     ANDROID_APP.get().and_then(|app| app.internal_data_path())
 }
 
+/// Make the existing relative asset paths (`data/hoi4/...`) resolve on Android.
+///
+/// External storage is preferred when present because `adb push` can write
+/// there without root; otherwise the app-private internal directory is used.
+#[cfg(target_os = "android")]
+fn prepare_android_storage(app: &AndroidApp) {
+    let Some(directory) = app
+        .external_data_path()
+        .or_else(|| app.internal_data_path())
+    else {
+        return;
+    };
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        eprintln!("[vulkan] cannot create Android data directory: {error}");
+        return;
+    }
+    if let Err(error) = std::env::set_current_dir(&directory) {
+        eprintln!("[vulkan] cannot use Android data directory: {error}");
+    }
+}
+
 /// Run the async game future inside a winit event loop backed by the Vulkan
 /// (wgpu) renderer.
 pub fn run(conf: Conf, future: impl Future<Output = ()> + 'static) {
@@ -262,6 +283,7 @@ pub fn run_android(
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
     let _ = ANDROID_APP.set(app.clone());
+    prepare_android_storage(&app);
 
     let event_loop = EventLoopBuilder::new()
         .with_android_app(app)
