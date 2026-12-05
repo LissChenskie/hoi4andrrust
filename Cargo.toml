@@ -7,7 +7,8 @@ license = "MIT"
 default-run = "hoi4-mobile"
 
 [dependencies]
-macroquad = "0.4"
+# Local Vulkan (wgpu) backend implementing the macroquad API surface we use.
+macroquad = { path = "crates/macroquad" }
 image = { version = "0.25", default-features = false, features = ["bmp", "tga", "png"] }
 
 serde = { version = "1", features = ["derive"] }

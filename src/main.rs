@@ -1,3 +1,7 @@
+// Android loads the game as a shared library launched by NativeActivity:
+// `android_main` is the entry symbol, so the binary needs no Rust `main`.
+#![cfg_attr(target_os = "android", no_main)]
+
 mod air_warfare;
 mod army_command_ui;
 mod army_controls;
@@ -3118,8 +3122,19 @@ fn draw_settings() -> Screen {
     }
 }
 
-#[macroquad::main(window_conf)]
-async fn main() {
+#[cfg(not(target_os = "android"))]
+fn main() {
+    macroquad::window::run(window_conf(), game_main());
+}
+
+/// NativeActivity entry point looked up by `android-activity`.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub fn android_main(app: macroquad::window::AndroidApp) {
+    macroquad::window::run_android(app, window_conf(), game_main());
+}
+
+async fn game_main() {
     init_ui_font();
     draw_loading("Загрузка определений и технологий…", 0.05);
     next_frame().await;
