@@ -349,6 +349,13 @@ impl Gfx {
         } else {
             caps.present_modes[0]
         };
+        if format != self.format {
+            // A driver is allowed to report a different preferred format after
+            // the surface is recreated; the pipeline is format-specific.
+            let pipeline = Self::build_pipeline(&self.device, &self.bind_group_layout, format);
+            self.pipeline = pipeline;
+            self.format = format;
+        }
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
