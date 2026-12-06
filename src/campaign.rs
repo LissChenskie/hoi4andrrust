@@ -649,30 +649,34 @@ impl<'a> Journal<'a> {
             .cloned()
             .unwrap_or_default();
         let ctx = Context::country(t);
-        self.research(t)
-            .source_modifiers
-            .retain(|k, _| !k.starts_with("dynamic:"));
+        // Read existing dynamic modifiers without cloning the country research
+        // state up front; most days recompute identical values.
+        let existing: BTreeMap<String, BTreeMap<String, f64>> = self
+            .research
+            .get(t)
+            .or_else(|| self.s.research.country(t))
+            .map(|c| {
+                c.source_modifiers
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("dynamic:"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut desired = BTreeMap::<String, BTreeMap<String, f64>>::new();
+        let mut removals: Vec<String> = Vec::new();
+        let mut cleared: Vec<String> = Vec::new();
         for (id, job) in active {
             self.step(0)?;
             let cat = self.cat;
             if job.expires.is_some_and(|h| h <= self.s.clock.elapsed_hours) {
-                self.state
-                    .to_mut()
-                    .dynamic_modifiers
-                    .get_mut(t)
-                    .unwrap()
-                    .remove(&id);
+                removals.push(id);
                 continue;
             }
             let raw = hoi4_mobile::script_validation::dynamic_definition(cat, &id)?;
             if let Some(b) = pdx::block(raw, "remove_trigger") {
                 if self.conditions(b, &ctx, 0)? {
-                    self.state
-                        .to_mut()
-                        .dynamic_modifiers
-                        .get_mut(t)
-                        .unwrap()
-                        .remove(&id);
+                    removals.push(id);
                     continue;
                 }
             }
@@ -693,19 +697,42 @@ impl<'a> Journal<'a> {
                         return Err("Dynamic modifier overflow".into());
                     }
                 }
-                self.research(t)
-                    .source_modifiers
-                    .insert(format!("dynamic:{id}"), values);
+                desired.insert(format!("dynamic:{id}"), values);
             }
-            if let Some(job) = self
+            // Only report a stale block for clearing; writing it unconditionally
+            // would clone the whole campaign state for every country each day.
+            if job.blocked.is_some() {
+                cleared.push(id);
+            }
+        }
+        if !removals.is_empty() {
+            let m = self
                 .state
                 .to_mut()
                 .dynamic_modifiers
                 .get_mut(t)
-                .and_then(|m| m.get_mut(&id))
-            {
-                job.blocked = None;
+                .unwrap();
+            for id in &removals {
+                m.remove(id);
             }
+        }
+        if !cleared.is_empty() {
+            let m = self
+                .state
+                .to_mut()
+                .dynamic_modifiers
+                .get_mut(t)
+                .unwrap();
+            for id in &cleared {
+                if let Some(job) = m.get_mut(id) {
+                    job.blocked = None;
+                }
+            }
+        }
+        if desired != existing {
+            let modifiers = &mut self.research(t).source_modifiers;
+            modifiers.retain(|k, _| !k.starts_with("dynamic:"));
+            modifiers.extend(desired);
         }
         Ok(())
     }
@@ -1962,7 +1989,12 @@ impl GameSession {
                     let Journal {
                         state, research, ..
                     } = j;
-                    self.campaign = state.into_owned();
+                    // `state.into_owned()` would clone the whole campaign even
+                    // when `refresh_dynamic` staged no state change, once per
+                    // country every day.
+                    if let std::borrow::Cow::Owned(state) = state {
+                        self.campaign = state;
+                    }
                     for (tag, mut c) in research {
                         c.revision = c.revision.saturating_add(1);
                         self.research.countries.insert(tag, c);

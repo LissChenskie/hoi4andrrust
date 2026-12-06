@@ -287,6 +287,7 @@ fn perf_probe_real_scripts_daily_cost() {
     s.initialize_research_dataset(&data, root);
     s.initialize_campaign_dynamic_history(cat, &rules);
     let (br, pr) = (BuildingRules::default(), ProductionRules::default());
+    crate::frame_profiler::set_phases_enabled(true);
     let started = Instant::now();
     let mut days: Vec<(f64, String)> = Vec::new();
     let max_days: usize = std::env::var("PROBE_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
@@ -305,6 +306,10 @@ fn perf_probe_real_scripts_daily_cost() {
     let mut slow = days.clone();
     slow.sort_by(|a, b| b.0.total_cmp(&a.0));
     println!("{} countries, {} days, {:.0} ms total, {:.1} ms average per day", tags.len(), days.len(), total, total / days.len() as f64);
+    println!("phases:");
+    for (name, ms, calls) in crate::frame_profiler::take_phase_totals() {
+        println!("   {name:<28} {ms:9.1} ms  ({calls} calls)");
+    }
     report_all();
     {
         let errors = &s.campaign.decisions.allowed_errors;
@@ -431,6 +436,28 @@ fn perf_probe_logistics_rebuild() {
             start.elapsed().as_secs_f64() * 1000.0 / rounds as f64,
             logistics.countries.len(), war.divisions.len());
     }
+    // Incremental cost: a war moves a handful of provinces each hour, so only
+    // the countries that can see them are re-solved.
+    logistics.rules.network_interval = 1000;
+    logistics.tick(&mut war, &world, 100);
+    let start = Instant::now();
+    let rounds = 12u64;
+    let mut province = 1000u32;
+    for hour in 1..=rounds {
+        for _ in 0..20 {
+            province = province % (width * height - 1) + 1;
+            let state = membership[&province];
+            let tag = format!("C{}", (state + 7) % 84);
+            world.set_province_controller(province, Some(&tag));
+        }
+        logistics.tick(&mut war, &world, 100 + hour);
+    }
+    println!(
+        "incremental: {:.2} ms per hour with 20 control changes ({} countries, {} divisions)",
+        start.elapsed().as_secs_f64() * 1000.0 / rounds as f64,
+        logistics.countries.len(),
+        war.divisions.len()
+    );
     hoi4_mobile::parallel::set_thread_override(None);
 }
 

@@ -27,9 +27,10 @@ pub fn definition<'a>(cat: &'a ResearchCatalogue, id: &str) -> Result<&'a Decisi
     if !record.problems.is_empty() {
         return Err(record.problems.join("; "));
     }
-    check(&record.raw, false)?;
+    if let Err(e) = record.validation.get_or_init(|| check(&record.raw, false)) {
+        return Err(e.clone());
+    }
     let category = category(cat, &record.category)?;
-    check(&category.raw, true)?;
     Ok(record)
 }
 pub fn category<'a>(cat: &'a ResearchCatalogue, id: &str) -> Result<&'a DecisionRecord, String> {
@@ -41,7 +42,9 @@ pub fn category<'a>(cat: &'a ResearchCatalogue, id: &str) -> Result<&'a Decision
     if !record.problems.is_empty() {
         return Err(record.problems.join("; "));
     }
-    check(&record.raw, true)?;
+    if let Err(e) = record.validation.get_or_init(|| check(&record.raw, true)) {
+        return Err(e.clone());
+    }
     Ok(record)
 }
 fn check(raw: &[Entry], category: bool) -> Result<(), String> {

@@ -46,6 +46,10 @@ pub struct DecisionRecord {
     pub raw: Vec<Entry>,
     #[serde(default)]
     pub problems: Vec<String>,
+    /// Structural validation is static for a loaded definition. Cache the
+    /// verdict because script predicates call it thousands of times per day.
+    #[serde(skip)]
+    pub validation: std::sync::OnceLock<Result<(), String>>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResearchScripts {

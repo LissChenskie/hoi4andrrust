@@ -67,7 +67,7 @@ impl Drop for Phase {
             PHASES.with(|p| {
                 let mut p = p.borrow_mut();
                 // A runaway loop must not grow this without bound between frames.
-                if p.len() < 4096 {
+                if p.len() < 65536 {
                     p.push((name, ms));
                 }
             });

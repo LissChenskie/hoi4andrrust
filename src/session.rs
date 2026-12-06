@@ -555,12 +555,24 @@ impl GameSession {
             .cloned()
             .collect();
         let phase = crate::frame_profiler::phase("sim.day.politics_focus");
-        self.research.refresh_sharing(catalogue);
+        {
+            let _p = crate::frame_profiler::phase("sim.day.sharing");
+            self.research.refresh_sharing(catalogue);
+        }
         // National focus progress advances once per completed game day, not
         // once per frame or once for every country's research tick.
-        self.tick_dynamic_modifiers(catalogue, research);
-        self.tick_politics(catalogue);
-        self.tick_focuses(catalogue, research);
+        {
+            let _p = crate::frame_profiler::phase("sim.day.dynamic_mods");
+            self.tick_dynamic_modifiers(catalogue, research);
+        }
+        {
+            let _p = crate::frame_profiler::phase("sim.day.politics");
+            self.tick_politics(catalogue);
+        }
+        {
+            let _p = crate::frame_profiler::phase("sim.day.focus");
+            self.tick_focuses(catalogue, research);
+        }
         drop(phase);
         let phase = crate::frame_profiler::phase("sim.day.research");
         let weekly_ai = self.research.day_index % 7 == 0;
@@ -581,10 +593,22 @@ impl GameSession {
         self.research.day_index += 1;
         drop(phase);
         let phase = crate::frame_profiler::phase("sim.day.modifiers");
-        self.refresh_research_contexts();
-        self.refresh_research_building_slots();
-        self.military.refresh_modifiers(&self.research);
-        self.military.tick_mobilization_day();
+        {
+            let _p = crate::frame_profiler::phase("sim.day.contexts");
+            self.refresh_research_contexts();
+        }
+        {
+            let _p = crate::frame_profiler::phase("sim.day.building_slots");
+            self.refresh_research_building_slots();
+        }
+        {
+            let _p = crate::frame_profiler::phase("sim.day.military_mods");
+            self.military.refresh_modifiers(&self.research);
+        }
+        {
+            let _p = crate::frame_profiler::phase("sim.day.mobilization");
+            self.military.tick_mobilization_day();
+        }
         drop(phase);
         let phase = crate::frame_profiler::phase("sim.day.trade");
         // Every country's production sees factories present at day start.
@@ -712,10 +736,12 @@ impl GameSession {
         }
         // Carriers draw aircraft from the same real equipment stockpile as
         // land airfields and never receive free replacement aircraft.
+        let _p = crate::frame_profiler::phase("sim.day.replenish");
         let mut navy = std::mem::take(&mut self.military.naval);
         navy.replenish_carriers(&self.world, &self.military, &mut self.production);
         self.military.naval = navy;
         self.military.replenish(&mut self.production);
+        drop(_p);
         drop(phase);
         let phase = crate::frame_profiler::phase("sim.day.construction");
         for tag in &tags {

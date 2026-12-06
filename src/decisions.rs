@@ -581,35 +581,39 @@ impl Journal<'_> {
             .into_iter()
             .flat_map(|m| m.keys().cloned())
             .collect();
-        if ids.is_empty()
-            && !self
-                .research
-                .get(&t)
-                .or_else(|| self.s.research.country(&t))
-                .is_some_and(|c| {
-                    c.source_modifiers
-                        .keys()
-                        .any(|k| k.starts_with("decision:"))
-                })
-        {
+        // Read the decision-granted modifiers without cloning the whole country
+        // research state. A daily refresh almost always recomputes the same
+        // values, and cloning every active country's `CountryResearch` just to
+        // throw the copy away dominated the daily tick.
+        let existing: BTreeMap<String, BTreeMap<String, f64>> = self
+            .research
+            .get(&t)
+            .or_else(|| self.s.research.country(&t))
+            .map(|c| {
+                c.source_modifiers
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("decision:"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty() && existing.is_empty() {
             return Ok(());
         }
-        self.research(&t)
-            .source_modifiers
-            .retain(|k, _| !k.starts_with("decision:"));
-        for id in ids {
+        let mut desired = BTreeMap::<String, BTreeMap<String, f64>>::new();
+        for id in &ids {
             if self
                 .state
                 .decisions
                 .active
                 .get(&t)
-                .and_then(|m| m.get(&id))
+                .and_then(|m| m.get(id))
                 .is_some_and(|j| j.blocked.is_some())
             {
                 continue;
             }
             self.step(0)?;
-            let record = decision_data::definition(self.cat, &id)?;
+            let record = decision_data::definition(self.cat, id)?;
             let mut values = BTreeMap::<String, f64>::new();
             for e in pdx::block(&record.raw, "modifier").unwrap_or(&[]) {
                 let n = self.num(atom(e)?, ctx)?;
@@ -620,11 +624,17 @@ impl Journal<'_> {
                 }
             }
             if !values.is_empty() {
-                self.research(&t)
-                    .source_modifiers
-                    .insert(format!("decision:{id}"), values);
+                desired.insert(format!("decision:{id}"), values);
             }
         }
+        // Only touch (and therefore clone) the research state when the set of
+        // decision modifiers actually changed.
+        if desired == existing {
+            return Ok(());
+        }
+        let modifiers = &mut self.research(&t).source_modifiers;
+        modifiers.retain(|k, _| !k.starts_with("decision:"));
+        modifiers.extend(desired);
         Ok(())
     }
     fn update_decision(&mut self, ctx: &Context, id: &str, daily: bool) -> Result<(), String> {
@@ -814,7 +824,10 @@ impl GameSession {
         {
             return;
         }
-        self.initialize_decisions(cat, rules);
+        {
+            let _p = crate::frame_profiler::phase("sim.decisions.init");
+            self.initialize_decisions(cat, rules);
+        }
         let day = self.clock.elapsed_hours / 24;
         let daily = self.campaign.decisions.last_day.is_none_or(|d| d < day);
         if daily {
@@ -838,23 +851,54 @@ impl GameSession {
         } else {
             Vec::new()
         };
+        let mission_set: BTreeSet<&String> = mission_ids.iter().copied().collect();
+        // A mission that is not active can only start on the daily pass through
+        // its `activation` trigger. Most missions are player-selectable and have
+        // none, so evaluating them is a no-op that used to cost a full transaction
+        // for every country every day.
+        let activatable: BTreeSet<&String> = if daily {
+            cat.scripts
+                .decisions
+                .iter()
+                .filter(|(_, record)| pdx::block(&record.raw, "activation").is_some())
+                .map(|(id, _)| id)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         for t in tags {
-            let ids: Vec<_> = if daily {
-                mission_ids
-                    .iter()
-                    .copied()
-                    .chain(
-                        self.campaign
-                            .decisions
-                            .active
-                            .get(&t)
-                            .into_iter()
-                            .flat_map(|m| m.keys()),
-                    )
-                    .cloned()
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect()
+            let ids: Vec<String> = if daily {
+                let initialized = self.campaign.decisions.initialized.contains(&t)
+                    || self.campaign.decisions.missions_initialized.contains(&t);
+                let mut ids = BTreeSet::new();
+                if !initialized {
+                    // A failed initialization is retried once a day and must keep
+                    // trying every mission so the retry can record its error.
+                    ids.extend(mission_ids.iter().map(|id| (*id).clone()));
+                } else {
+                    // Eligibility is cached at initialization, so only the
+                    // country's small allowed/error sets can run this pass. Scan
+                    // the ~400 mission definitions only once above, not per
+                    // country.
+                    if let Some(m) = self.campaign.decisions.allowed.get(&t) {
+                        for id in m.keys() {
+                            if mission_set.contains(id) {
+                                ids.insert(id.clone());
+                            }
+                        }
+                    }
+                    if let Some(m) = self.campaign.decisions.allowed_errors.get(&t) {
+                        for id in m.keys() {
+                            if mission_set.contains(id) {
+                                ids.insert(id.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(m) = self.campaign.decisions.active.get(&t) {
+                    ids.extend(m.keys().cloned());
+                }
+                ids.into_iter().collect()
             } else {
                 self.campaign
                     .decisions
@@ -942,9 +986,29 @@ impl GameSession {
                 {
                     continue;
                 }
-                let result = self.campaign_transaction(cat, rules, |j| {
-                    j.update_decision(&Context::country(&t), &id, daily)
-                });
+                if daily
+                    && !self
+                        .campaign
+                        .decisions
+                        .active
+                        .get(&t)
+                        .is_some_and(|m| m.contains_key(&id))
+                    && !activatable.contains(&id)
+                    && !self
+                        .campaign
+                        .decisions
+                        .allowed_errors
+                        .get(&t)
+                        .is_some_and(|m| m.contains_key(&id))
+                {
+                    continue;
+                }
+                let result = {
+                    let _p = crate::frame_profiler::phase("sim.decisions.update");
+                    self.campaign_transaction(cat, rules, |j| {
+                        j.update_decision(&Context::country(&t), &id, daily)
+                    })
+                };
                 if result.is_ok()
                     && !self
                         .campaign
@@ -981,9 +1045,12 @@ impl GameSession {
                 }
             }
             if daily {
-                let refresh = self.campaign_transaction(cat, rules, |j| {
-                    j.refresh_decision_modifiers(&Context::country(&t))
-                });
+                let refresh = {
+                    let _p = crate::frame_profiler::phase("sim.decisions.modifiers");
+                    self.campaign_transaction(cat, rules, |j| {
+                        j.refresh_decision_modifiers(&Context::country(&t))
+                    })
+                };
                 if refresh.is_ok() {
                     if let Some(failures) = self.campaign.decisions.failures.get_mut(&t) {
                         failures.remove("modifier_refresh");
@@ -1040,6 +1107,7 @@ mod tests {
                     source: "authored".into(),
                     raw: e.block().unwrap().to_vec(),
                     problems: vec![],
+                    ..Default::default()
                 },
             );
         }
@@ -1316,12 +1384,10 @@ mod tests {
                 n
             );
         }
-        cat.scripts
-            .decisions
-            .get_mut("d")
-            .unwrap()
-            .raw
-            .extend(parse_pdx("state_target=yes").unwrap());
+        let record = cat.scripts.decisions.get_mut("d").unwrap();
+        record.raw.extend(parse_pdx("state_target=yes").unwrap());
+        // Validation is cached; editing raw in place invalidates the verdict.
+        record.validation = Default::default();
         let before = serde_json::to_value(&s).unwrap();
         assert!(
             select(&mut s, &cat, "d")

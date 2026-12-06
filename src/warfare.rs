@@ -345,6 +345,9 @@ impl Warfare {
         let entered_attacker = !self.wars.iter().any(|(x, y)| x == a || y == a);
         let entered_defender = !self.wars.iter().any(|(x, y)| x == b || y == b);
         self.wars.insert(Self::pair(a, b));
+        // War changes who may trace supply through whose land, so the next
+        // logistics solve must not trust movement-only incremental updates.
+        self.logistics.network_key = None;
         self.script_transitions.push_back(WarTransition::Added {
             attacker: a.into(),
             defender: b.into(),
@@ -363,6 +366,7 @@ impl Warfare {
         let entered_attacker = !self.wars.iter().any(|(x, y)| x == a || y == a);
         let entered_defender = !self.wars.iter().any(|(x, y)| x == b || y == b);
         if self.wars.insert(Self::pair(a, b)) {
+            self.logistics.network_key = None;
             self.script_transitions.push_back(WarTransition::Added {
                 attacker: a.into(),
                 defender: b.into(),
@@ -376,6 +380,7 @@ impl Warfare {
         if !self.wars.remove(&Self::pair(a, b)) {
             return;
         }
+        self.logistics.network_key = None;
         let peace_a = !self.wars.iter().any(|(x, y)| x == a || y == a);
         let peace_b = !self.wars.iter().any(|(x, y)| x == b || y == b);
         if peace_a || peace_b {
@@ -585,6 +590,7 @@ impl Warfare {
     }
 
     pub fn refresh_modifiers(&mut self, research: &ResearchWorld) {
+        let mut changed_countries = BTreeSet::new();
         for (tag, country) in &mut self.countries {
             let known = research
                 .country(tag)
@@ -701,9 +707,21 @@ impl Warfare {
                 }
                 country.mobilization_target = Some(total);
             }
+            // Recompute a country's divisions only when its computed modifiers
+            // actually changed. The aggregate below is the daily cost, and most
+            // countries' modifiers are identical from one day to the next.
+            if country.modifiers != m {
+                changed_countries.insert(tag.clone());
+            }
             country.modifiers = m;
         }
+        if changed_countries.is_empty() {
+            return;
+        }
         for division in self.divisions.values_mut().filter(|d| !d.destroyed) {
+            if !changed_countries.contains(&division.country) {
+                continue;
+            }
             if let Some(country) = self.countries.get(&division.country) {
                 division.coordination = country.modifiers.value("coordination");
                 division.reinforce_bonus = country.modifiers.value("reinforce_rate");
@@ -1320,16 +1338,19 @@ impl Warfare {
         }
         Ok(())
     }
-    pub fn return_surplus(&mut self, id: u64, production: &mut ProductionState) {
+    /// Trim over-equipped models and surplus manpower back to the stockpile.
+    /// Returns whether anything actually moved, so callers can skip rebuilding
+    /// the (expensive) derived stats for the common already-correct division.
+    pub fn return_surplus(&mut self, id: u64, production: &mut ProductionState) -> bool {
         if !self
             .divisions
             .get(&id)
             .is_some_and(|d| self.logistics.can_deliver(&d.country, d.province))
         {
-            return;
+            return false;
         }
         let Some(d) = self.divisions.get_mut(&id).filter(|d| !d.destroyed) else {
-            return;
+            return false;
         };
         let mut remaining: BTreeMap<_, _> = d
             .derived
@@ -1343,6 +1364,7 @@ impl Warfare {
             .filter_map(|id| self.catalogue.equipment.get(id))
             .collect();
         models.sort_by(|a, b| b.year.cmp(&a.year).then(a.id.cmp(&b.id)));
+        let mut changed = false;
         for def in models {
             let quantity = d.equipment.get_mut(&def.id).unwrap();
             let needed = remaining.entry(def.archetype.clone()).or_default();
@@ -1351,6 +1373,7 @@ impl Warfare {
             *needed -= u64::from(keep);
             *quantity = keep;
             if returned > 0 {
+                changed = true;
                 let stock = production
                     .country_mut(&d.country)
                     .model_stockpile
@@ -1365,21 +1388,28 @@ impl Warfare {
             .saturating_sub(d.derived.stats.manpower.ceil().max(0.0) as u32);
         d.manpower -= surplus;
         if surplus > 0 {
+            changed = true;
             let army = self.countries.entry(d.country.clone()).or_default();
             army.manpower_pool = army.manpower_pool.saturating_add(u64::from(surplus));
         }
-        if let Some(army) = self.countries.get(&d.country) {
-            if let Some(t) = army.templates.get(&d.template) {
-                if let Ok(derived) =
-                    self.catalogue
-                        .aggregate(t, &army.modifiers, Some(&d.equipment))
-                {
-                    d.derived = derived;
+        // Rebuilding derived stats is only needed when the inventory changed.
+        if changed {
+            if let Some(army) = self.countries.get(&d.country) {
+                if let Some(t) = army.templates.get(&d.template) {
+                    if let Ok(derived) =
+                        self.catalogue
+                            .aggregate(t, &army.modifiers, Some(&d.equipment))
+                    {
+                        d.derived = derived;
+                    }
                 }
             }
         }
+        changed
     }
-    fn refit_preferred_equipment(&mut self, id: u64, production: &mut ProductionState) {
+    /// Swap older/less-preferred models for preferred ones when stock exists.
+    /// Returns whether the division's inventory changed.
+    fn refit_preferred_equipment(&mut self, id: u64, production: &mut ProductionState) -> bool {
         let limited = self.logistics.enabled && self.logistics.last_hour.is_some();
         let unit_cost = self.logistics.rules.equipment_transport_weight.max(1e-9);
         let mut cargo = if limited {
@@ -1396,13 +1426,13 @@ impl Warfare {
             .get_mut(&id)
             .filter(|d| !d.destroyed && d.battle.is_none() && d.supply_fraction > 0.0)
         else {
-            return;
+            return false;
         };
         let Some(army) = self.countries.get(&d.country) else {
-            return;
+            return false;
         };
         let Some(t) = army.templates.get(&d.template) else {
-            return;
+            return false;
         };
         let stock = &mut production.country_mut(&d.country).model_stockpile;
         let preferences: BTreeMap<_, _> = d
@@ -1421,6 +1451,7 @@ impl Warfare {
                     .map(|id| (kind.clone(), id))
             })
             .collect();
+        let mut changed = false;
         for (archetype, preferred) in &preferences {
             if !self
                 .catalogue
@@ -1472,12 +1503,14 @@ impl Warfare {
                 *stock.entry(model.clone()).or_default() += u64::from(replacement);
                 *d.equipment.get_mut(&model).unwrap() -= replacement;
                 *d.equipment.entry(preferred.clone()).or_default() += replacement;
+                changed = true;
             }
         }
         d.equipment.retain(|_, n| *n > 0);
         if limited {
             self.logistics.reinforcement_credit.insert(id, cargo);
         }
+        changed
     }
     pub fn recruit(
         &mut self,
@@ -1618,8 +1651,8 @@ impl Warfare {
             if !connected {
                 continue;
             }
-            self.return_surplus(id, production);
-            self.refit_preferred_equipment(id, production);
+            let structural = self.return_surplus(id, production)
+                | self.refit_preferred_equipment(id, production);
             // Model upgrades consume the same budget before unfilled models.
             if cargo_limited {
                 cargo = self
@@ -1641,22 +1674,22 @@ impl Warfare {
                 .equipment_fraction(d)
                 .min(f64::from(d.manpower) / d.derived.stats.manpower.max(1.0));
             let needs = d.derived.equipment.clone();
-            let old_equipment = d.equipment.clone();
+            // Count the current inventory per archetype once instead of cloning
+            // `d.equipment` and rescanning it for every archetype.
+            let mut actual_by_archetype: BTreeMap<String, u64> = BTreeMap::new();
+            for (model, n) in &d.equipment {
+                if let Some(e) = self.catalogue.equipment.get(model) {
+                    *actual_by_archetype.entry(e.archetype.clone()).or_default() +=
+                        u64::from(*n);
+                }
+            }
             let max_manpower = d.derived.stats.manpower.ceil() as u32;
             let old_manpower = d.manpower;
             let stock = &mut production.country_mut(&tag).model_stockpile;
             let d = self.divisions.get_mut(&id).unwrap();
+            let mut equipment_taken = false;
             for (archetype, needed) in needs {
-                let actual: u64 = old_equipment
-                    .iter()
-                    .filter_map(|(model, n)| {
-                        self.catalogue
-                            .equipment
-                            .get(model)
-                            .filter(|e| e.archetype == archetype)
-                            .map(|_| u64::from(*n))
-                    })
-                    .sum();
+                let actual = actual_by_archetype.get(&archetype).copied().unwrap_or(0);
                 let mut deficit = (needed.ceil() as u64).saturating_sub(actual);
                 let mut models: Vec<_> = stock
                     .keys()
@@ -1697,6 +1730,9 @@ impl Warfare {
                     }
                     *d.equipment.entry(model.id.clone()).or_default() += taken as u32;
                     deficit -= taken;
+                    if taken > 0 {
+                        equipment_taken = true;
+                    }
                 }
             }
             let army = self.countries.entry(tag).or_default();
@@ -1713,13 +1749,19 @@ impl Warfare {
                 cargo = (cargo - men as f64 * manpower_weight).max(0.);
             }
             d.manpower = d.manpower.saturating_add(men as u32);
+            if cargo_limited {
+                self.logistics.reinforcement_credit.insert(id, cargo);
+            }
+            // Rebuilding the aggregate and HP bookkeeping is only necessary when
+            // this division actually changed. A stable division is the common
+            // case, and the aggregate dominated the daily reinforcement cost.
+            if !(structural || equipment_taken || men > 0) {
+                continue;
+            }
             let after = self.equipment_fraction(&self.divisions[&id]).min(
                 f64::from(self.divisions[&id].manpower)
                     / self.divisions[&id].derived.stats.manpower.max(1.0),
             );
-            if cargo_limited {
-                self.logistics.reinforcement_credit.insert(id, cargo);
-            }
             let d = self.divisions.get_mut(&id).unwrap();
             // apply_damage converts HP loss into people/equipment using the
             // casualty coefficient. Invert the same conversion on replacement;

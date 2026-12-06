@@ -158,6 +158,20 @@ pub struct LogisticsState {
     /// Carry-over of network-allocated reinforcement cargo, in supply-equivalent units.
     pub reinforcement_credit: BTreeMap<u64, f64>,
     pub network_key: Option<(u64, u64)>,
+    /// Controller snapshot at the last network solve. Used to rebuild only the
+    /// countries whose supply area actually changed instead of all of them.
+    #[serde(skip)]
+    pub control_snapshot: BTreeMap<u32, std::sync::Arc<str>>,
+    #[serde(skip)]
+    pub control_snapshot_revision: Option<u64>,
+    /// Countries whose reinforcement demand changed since the last solve.
+    #[serde(skip)]
+    pub pending_rebuild: BTreeSet<String>,
+    /// Province each division occupied at the last network solve. Re-solving is
+    /// needed only for countries whose units actually moved, instead of for the
+    /// whole network on a cadence timer.
+    #[serde(skip)]
+    pub division_provinces: BTreeMap<u64, u32>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -425,8 +439,29 @@ fn rebuild_country(
         let edge = flow.add(n, sink, demand);
         sinks.push((d.id, n, edge, demand));
     }
+    // Hubs are far fewer than provinces, and a hub's reach usually holds only a
+    // handful of units. Bucket divisions by province once so the per-hub loop
+    // touches reachable provinces instead of scanning every division.
+    let mut units_by_province: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (i, d) in units.iter().enumerate() {
+        units_by_province.entry(d.province).or_default().push(i);
+    }
+    let mut infra_by_province: BTreeMap<u32, u16> = BTreeMap::new();
+    let mut infra_of = |province: u32| -> u16 {
+        *infra_by_province.entry(province).or_insert_with(|| {
+            world
+                .provinces
+                .get(&province)
+                .and_then(|p| p.state_id)
+                .and_then(|s| world.states.get(&s))
+                .map_or(0, |s| s.economy.infrastructure)
+        })
+    };
     let mut truck_budget = country.truck_count();
     let mut hub_ranges = BTreeMap::new();
+    // A hub's reach is also needed to mark serviced provinces below, so keep it
+    // instead of running the same bounded BFS twice.
+    let mut hub_reach: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
     for (&p, &n) in &nodes {
         let c = w.conditions.get(&p);
         if p != capital && !c.is_some_and(|c| c.supply_node || c.naval_base > 0) {
@@ -447,19 +482,31 @@ fn rebuild_country(
         let reach = reachable(w, world, tag, p, range);
         let hub = flow.node();
         flow.add(n, hub, inputs.rules.hub_capacity);
-        for (i, d) in units.iter().enumerate() {
-            if let Some(&distance) = reach.get(&d.province) {
-                let infra = world
-                    .provinces
-                    .get(&d.province)
-                    .and_then(|p| p.state_id)
-                    .and_then(|s| world.states.get(&s))
-                    .map_or(0, |s| s.economy.infrastructure);
+        // The join is cheaper when it iterates whichever side is smaller:
+        // reach is a province map while a country usually holds only a few units.
+        if units.len() <= reach.len() {
+            for (i, d) in units.iter().enumerate() {
+                if let Some(&distance) = reach.get(&d.province) {
+                    let infra = infra_of(d.province);
+                    let efficiency =
+                        (1. + f64::from(infra) * 0.1) / (1. + f64::from(distance) * 0.25);
+                    flow.add(hub, sinks[i].1, sinks[i].3 * efficiency.min(1.));
+                }
+            }
+        } else {
+            for (&province, &distance) in &reach {
+                let Some(indices) = units_by_province.get(&province) else {
+                    continue;
+                };
+                let infra = infra_of(province);
                 let efficiency =
                     (1. + f64::from(infra) * 0.1) / (1. + f64::from(distance) * 0.25);
-                flow.add(hub, sinks[i].1, sinks[i].3 * efficiency.min(1.));
+                for &i in indices {
+                    flow.add(hub, sinks[i].1, sinks[i].3 * efficiency.min(1.));
+                }
             }
         }
+        hub_reach.insert(p, reach);
     }
     let mut seen = BTreeSet::from([source]);
     let mut q = VecDeque::from([source]);
@@ -477,18 +524,19 @@ fn rebuild_country(
                     .get(&p)
                     .is_some_and(|c| c.supply_node || c.naval_base > 0))
         {
-            for province in reachable(
-                w,
-                world,
-                tag,
-                p,
-                hub_ranges
-                    .get(&p)
-                    .copied()
-                    .unwrap_or(inputs.rules.last_mile_hops),
-            )
-            .keys()
-            {
+            let reach = hub_reach.entry(p).or_insert_with(|| {
+                reachable(
+                    w,
+                    world,
+                    tag,
+                    p,
+                    hub_ranges
+                        .get(&p)
+                        .copied()
+                        .unwrap_or(inputs.rules.last_mile_hops),
+                )
+            });
+            for province in reach.keys() {
                 serviced.insert(*province);
             }
         }
@@ -512,13 +560,12 @@ fn rebuild_country(
         .sum::<f64>();
     let mut high = (maximum / reachable_demand.max(1e-9)).min(1.);
     let mut low = 0.;
-    let mut best = baseline.clone();
-    for &(_, n, e, _) in &sinks {
-        best.edges[n][e].2 = 0.;
-    }
+    // Reuse one trial graph instead of keeping the best solve: the ratios are
+    // only a search, and a graph clone per successful probe dominated the cost.
+    let mut trial = baseline.clone();
     for _ in 0..12 {
         let ratio = (low + high) * 0.5;
-        let mut trial = baseline.clone();
+        trial.clone_from(&baseline);
         let mut required = 0.;
         for &(_, n, e, d) in &sinks {
             let cap = if seen.contains(&n) { d * ratio } else { 0. };
@@ -532,19 +579,23 @@ fn rebuild_country(
             .sum::<f64>();
         if remainder <= required.max(1.) * 1e-8 {
             low = ratio;
-            best = trial;
         } else {
             high = ratio;
         }
     }
-    flow = best;
+    // Rebuild the winning floor from the baseline one last time, then hand the
+    // remaining capacity to every reachable unit.
+    trial.clone_from(&baseline);
     for &(_, n, e, d) in &sinks {
-        flow.edges[n][e].2 += d - if seen.contains(&n) { d * low } else { 0. };
+        trial.edges[n][e].2 = if seen.contains(&n) { d * low } else { 0. };
     }
-    flow.solve(source, sink);
+    trial.solve(source, sink);
+    for &(_, n, e, d) in &sinks {
+        trial.edges[n][e].2 += d - if seen.contains(&n) { d * low } else { 0. };
+    }
+    trial.solve(source, sink);
     for (id, n, e, demand) in sinks {
-        delivery
-            .insert(id, (demand - flow.edges[n][e].2).clamp(0., demand));
+        delivery.insert(id, (demand - trial.edges[n][e].2).clamp(0., demand));
     }
     (delivery, serviced)
 }
@@ -555,7 +606,9 @@ impl LogisticsState {
         let actual = committed.min(c.convoys);
         if c.trade_convoys_committed != actual {
             c.trade_convoys_committed = actual;
-            self.network_key = None;
+            // Only this country's convoy pool changed; re-solve just it on the
+            // next tick instead of every country.
+            self.pending_rebuild.insert(tag.to_owned());
         }
     }
     /// A motorized hub owns reserved trucks; production stocks cannot be reused
@@ -566,7 +619,7 @@ impl LogisticsState {
         world: &World,
         catalogue: &crate::military_model::MilitaryCatalogue,
     ) {
-        let mut reservation_changed = false;
+        let mut dirty = BTreeSet::new();
         for (tag, c) in &mut self.countries {
             let before = c.truck_count();
             let hubs = self
@@ -597,12 +650,13 @@ impl LogisticsState {
                 excess -= returned;
                 *stock.entry(model.clone()).or_default() += returned;
             }
-            reservation_changed |= c.truck_count() != before;
+            if c.truck_count() != before {
+                dirty.insert(tag.clone());
+            }
         }
-        if reservation_changed {
-            // Newly allocated trucks change the effective motorization range.
-            self.network_key = None;
-        }
+        // Newly allocated trucks change the effective motorization range of
+        // this country only, so its next solve is enough.
+        self.pending_rebuild.extend(dirty);
     }
     pub fn validate(&self, world: &World) -> Result<(), String> {
         if self.dispatch_schema > 2 {
@@ -851,12 +905,50 @@ impl LogisticsState {
             }
         }
         if self.reinforcement_requests != requests {
+            let mut dirty = BTreeSet::new();
+            let ids: BTreeSet<u64> = self
+                .reinforcement_requests
+                .keys()
+                .chain(requests.keys())
+                .copied()
+                .collect();
+            for id in ids {
+                if self.reinforcement_requests.get(&id) == requests.get(&id) {
+                    continue;
+                }
+                // A destroyed or vanished division has no live country to
+                // attribute here. The next cadence rebuild drops it, and its
+                // stale delivery entries are pruned every tick by `tick`.
+                if let Some(d) = w.divisions.get(&id) {
+                    if !d.destroyed {
+                        dirty.insert(d.country.clone());
+                    }
+                }
+            }
             self.reinforcement_requests = requests;
-            self.network_key = None;
+            self.pending_rebuild.extend(dirty);
         }
     }
 
     fn rebuild(&mut self, w: &Warfare, world: &World) {
+        self.delivery.clear();
+        self.serviced.clear();
+        self.pending_rebuild.clear();
+        let tags: Vec<String> = self.countries.keys().cloned().collect();
+        self.rebuild_tags(w, world, &tags);
+        self.sync_control_snapshot(world);
+    }
+
+    /// Re-solve only the given countries and replace their dispatch results.
+    /// `rebuild` keeps the other countries untouched.
+    fn rebuild_tags(&mut self, w: &Warfare, world: &World, tags: &[String]) {
+        let targets: Vec<&String> = tags
+            .iter()
+            .filter(|tag| self.countries.contains_key(*tag))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
         let sea_components = sea_components(world, &self.blocked_sea);
         let inputs = NetworkInputs {
             rules: &self.rules,
@@ -867,11 +959,8 @@ impl LogisticsState {
             division_state: &self.divisions,
             countries: &self.countries,
         };
-        let mut jobs: Vec<(&String, Option<(BTreeMap<u64, f64>, BTreeSet<u32>)>)> = self
-            .countries
-            .keys()
-            .map(|tag| (tag, None))
-            .collect();
+        let mut jobs: Vec<(&String, Option<(BTreeMap<u64, f64>, BTreeSet<u32>)>)> =
+            targets.into_iter().map(|tag| (tag, None)).collect();
         hoi4_mobile::parallel::for_each_mut_with(
             hoi4_mobile::parallel::thread_budget(),
             &mut jobs,
@@ -879,16 +968,90 @@ impl LogisticsState {
                 *out = Some(rebuild_country(w, world, &inputs, tag));
             },
         );
-        self.delivery.clear();
-        self.serviced.clear();
         for (tag, result) in jobs {
-            let (delivered, reachable) = result.expect("every country is solved exactly once");
+            // Drop this country's previous allocation (and destroyed units)
+            // before merging the new one.
+            self.delivery.retain(|id, _| {
+                w.divisions
+                    .get(id)
+                    .is_some_and(|d| !d.destroyed && d.country != *tag)
+            });
+            self.serviced.retain(|(country, _)| country != tag);
+            let (delivered, reachable) = result.expect("every requested country is solved once");
             self.delivery.extend(delivered);
             for province in reachable {
                 self.serviced.insert((tag.clone(), province));
             }
         }
     }
+
+    fn sync_control_snapshot(&mut self, world: &World) {
+        self.control_snapshot.clear();
+        for province in world.provinces.values() {
+            if let Some(controller) = &province.controller {
+                self.control_snapshot
+                    .insert(province.id, std::sync::Arc::from(controller.as_str()));
+            }
+        }
+        self.control_snapshot_revision = Some(world.control_revision);
+    }
+
+    /// Countries whose `controlled` provinces changed since `revision`.
+    /// A province that changed hands affects its old and new controller and
+    /// every country sharing military access with either of them; other
+    /// countries cannot have a supply path through that province.
+    fn countries_dirtied_since(&mut self, w: &Warfare, world: &World, revision: u64) -> Vec<String> {
+        let mut changed = BTreeSet::new();
+        for province in world.provinces.values() {
+            if province.control_revision <= revision {
+                continue;
+            }
+            if let Some(old) = self.control_snapshot.get(&province.id) {
+                changed.insert(old.to_string());
+            }
+            match &province.controller {
+                Some(controller) => {
+                    changed.insert(controller.clone());
+                    self.control_snapshot
+                        .insert(province.id, std::sync::Arc::from(controller.as_str()));
+                }
+                None => {
+                    self.control_snapshot.remove(&province.id);
+                }
+            }
+        }
+        let mut dirty = changed.clone();
+        for (a, b) in &w.military_access {
+            if changed.contains(a) {
+                dirty.insert(b.clone());
+            }
+            if changed.contains(b) {
+                dirty.insert(a.clone());
+            }
+        }
+        dirty.into_iter().collect()
+    }
+
+    /// Countries with a division that entered a new province (or was created)
+    /// since the last solve. Their supply reach can now differ, so only they
+    /// need a fresh solve; a division stopping in place does not.
+    fn divisions_dirtied_since(&mut self, w: &Warfare) -> BTreeSet<String> {
+        let mut dirty = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for (id, d) in &w.divisions {
+            if d.destroyed {
+                continue;
+            }
+            seen.insert(*id);
+            if self.division_provinces.get(id) != Some(&d.province) {
+                self.division_provinces.insert(*id, d.province);
+                dirty.insert(d.country.clone());
+            }
+        }
+        self.division_provinces.retain(|id, _| seen.contains(id));
+        dirty
+    }
+
     pub fn tick(&mut self, w: &mut Warfare, world: &World, hour: u64) {
         if !self.enabled || self.last_hour == Some(hour) {
             return;
@@ -901,13 +1064,47 @@ impl LogisticsState {
                 self.rules.profile = "mobile-logistics-v2-approximation".into();
             }
         }
-        let key = (
-            world.control_revision,
-            hour / self.rules.network_interval.max(1),
-        );
-        if self.network_key != Some(key) {
+        let interval_key = hour / self.rules.network_interval.max(1);
+        let control_changed = self
+            .network_key
+            .is_some_and(|(revision, _)| world.control_revision != revision);
+        // Units that moved (or were created) since the last solve can change the
+        // supply reach of their own country only. Track them every hour so the
+        // old cadence full rebuild is no longer needed for movement.
+        let moved = self.divisions_dirtied_since(w);
+        // A loaded save has no controller snapshot. Trust its stored allocation
+        // until control actually changes; then solve everything once to rebuild
+        // the snapshot.
+        let stored_revision = self.network_key.map(|key| key.0);
+        let stale_snapshot = control_changed && self.control_snapshot_revision != stored_revision;
+        // War/access/infrastructure changes are not captured by control or unit
+        // movement, so keep a periodic safety refresh. It runs on every fourth
+        // cadence boundary (24 h by default) instead of on every boundary, which
+        // removed the recurring ~100 ms hitch every 6 h.
+        let safety = self
+            .network_key
+            .is_some_and(|(_, prev)| interval_key != prev && interval_key % 4 == 0);
+        let full = self.network_key.is_none() || stale_snapshot || safety;
+        if full {
             self.rebuild(w, world);
-            self.network_key = Some(key);
+        } else {
+            let revision = self.network_key.map_or(world.control_revision, |key| key.0);
+            // A control change usually touches a handful of provinces, and a
+            // reinforcement request or a unit move only its own country. Re-solve
+            // just those instead of all 80+ countries.
+            let mut dirty = std::mem::take(&mut self.pending_rebuild);
+            dirty.extend(moved);
+            if control_changed {
+                dirty.extend(self.countries_dirtied_since(w, world, revision));
+                self.control_snapshot_revision = Some(world.control_revision);
+            }
+            if !dirty.is_empty() {
+                let dirty: Vec<String> = dirty.into_iter().collect();
+                self.rebuild_tags(w, world, &dirty);
+            }
+        }
+        if full || control_changed || self.network_key.map(|key| key.1) != Some(interval_key) {
+            self.network_key = Some((world.control_revision, interval_key));
         }
         self.divisions
             .retain(|id, _| w.divisions.get(id).is_some_and(|d| !d.destroyed));
@@ -1195,7 +1392,7 @@ mod integration_regressions {
             },
         );
         logistics.reserve_trucks(&mut production, &world, &db);
-        assert_eq!(logistics.network_key, None);
+        assert!(logistics.pending_rebuild.contains("A"));
         assert_eq!(
             production.country("A").unwrap().model_stockpile["truck_test"],
             15
@@ -1214,6 +1411,42 @@ mod integration_regressions {
             55
         );
         assert_eq!(logistics.countries["A"].truck_count(), 0);
+    }
+
+    #[test]
+    fn incremental_control_rebuild_matches_full_rebuild() {
+        let make = || {
+            let world = crate::warfare::tests::world();
+            let mut war = Warfare::default();
+            let mut logistics = LogisticsState::default();
+            logistics.enabled = true;
+            for (i, (tag, capital)) in [("A", 1), ("B", 2)].into_iter().enumerate() {
+                war.countries.insert(tag.into(), Default::default());
+                logistics.countries.insert(
+                    tag.into(),
+                    CountryLogistics {
+                        capital: Some(capital),
+                        convoys: 20,
+                        ..Default::default()
+                    },
+                );
+                let mut d = crate::military_model::tests::division(i as u64 + 1, tag, capital);
+                d.derived.stats.supply = 8.;
+                d.derived.stats.fuel = 8.;
+                war.divisions.insert(d.id, d);
+            }
+            logistics.tick(&mut war, &world, 0);
+            (world, war, logistics)
+        };
+        let (mut incremental_world, mut incremental_war, mut incremental) = make();
+        let (mut full_world, mut full_war, mut full) = make();
+        incremental_world.set_province_controller(2, Some("A"));
+        full_world.set_province_controller(2, Some("A"));
+        incremental.tick(&mut incremental_war, &incremental_world, 1);
+        full.network_key = None;
+        full.tick(&mut full_war, &full_world, 1);
+        assert_eq!(incremental.delivery, full.delivery);
+        assert_eq!(incremental.serviced, full.serviced);
     }
 
     #[test]

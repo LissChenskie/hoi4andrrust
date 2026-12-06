@@ -242,7 +242,7 @@ pub struct MilitaryCatalogue {
     pub source_files: BTreeMap<String, u64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MilitaryModifiers {
     pub country: StatBlock,
     pub unit: BTreeMap<String, StatBlock>,

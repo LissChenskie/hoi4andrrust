@@ -134,10 +134,32 @@ pub fn rgba_pixels(
     state_ids_by_pixel: &crate::map_pixels::StatePixelIds,
     colors: &HashMap<u32, [u8; 4]>,
 ) -> Vec<u8> {
-    let mut pixels = vec![0u8; state_ids_by_pixel.len() * 4];
-    for idx in 0..state_ids_by_pixel.len() {
-        if let Some(color) = state_ids_by_pixel.get(idx).and_then(|id| colors.get(&id)) {
-            pixels[idx * 4..idx * 4 + 4].copy_from_slice(color);
+    // A dense lookup indexed by state id avoids two hash-map probes for each of
+    // the ~11M map pixels. Rebuilding this overlay happens whenever the selected
+    // building changes, so the hash lookups used to freeze the UI for ~200 ms.
+    let max_id = colors.keys().copied().max().unwrap_or(0) as usize;
+    let mut lut = vec![[0u8; 4]; max_id.saturating_add(1)];
+    for (&id, color) in colors {
+        if let Some(slot) = lut.get_mut(id as usize) {
+            *slot = *color;
+        }
+    }
+    let len = state_ids_by_pixel.len();
+    let mut pixels = vec![0u8; len * 4];
+    match state_ids_by_pixel {
+        crate::map_pixels::StatePixelIds::Compact(ids) => {
+            for (chunk, &id) in pixels.chunks_exact_mut(4).zip(ids.iter()) {
+                if let Some(color) = lut.get(id as usize) {
+                    chunk.copy_from_slice(color);
+                }
+            }
+        }
+        crate::map_pixels::StatePixelIds::Wide(ids) => {
+            for (chunk, &id) in pixels.chunks_exact_mut(4).zip(ids.iter()) {
+                if let Some(color) = lut.get(id as usize) {
+                    chunk.copy_from_slice(color);
+                }
+            }
         }
     }
     pixels
