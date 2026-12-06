@@ -591,12 +591,12 @@ impl Warfare {
 
     pub fn refresh_modifiers(&mut self, research: &ResearchWorld) {
         let mut changed_countries = BTreeSet::new();
+        let empty = BTreeSet::new();
         for (tag, country) in &mut self.countries {
-            let known = research
-                .country(tag)
-                .map(|c| c.researched.clone())
-                .unwrap_or_default();
-            let mut m = MilitaryModifiers::from_research(&self.catalogue, &known);
+            // Borrow the researched set instead of cloning it for every country
+            // on both daily refresh passes.
+            let known = research.country(tag).map_or(&empty, |c| &c.researched);
+            let mut m = MilitaryModifiers::from_research(&self.catalogue, known);
             for (k, v) in &country.base_modifiers {
                 *m.country.entry(k.clone()).or_default() += v;
             }
@@ -661,7 +661,7 @@ impl Warfare {
                 }
             }
             m.dlcs = country.modifiers.dlcs.clone();
-            for tech in &known {
+            for tech in known {
                 if let Some(effect) = self.catalogue.technologies.get(tech) {
                     for unlock in &effect.conditional_unlocks {
                         let ctx = crate::land_combat::TacticContext {
