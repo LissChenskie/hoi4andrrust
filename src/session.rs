@@ -488,24 +488,32 @@ impl GameSession {
         research: &ResearchRules,
     ) -> bool {
         let phase = crate::frame_profiler::phase("sim.hour.logistics_prep");
+        let init_phase = crate::frame_profiler::phase("log.prep_builders");
         construction::initialize_builders(&self.world, &mut self.construction_queues);
+        drop(init_phase);
         // Persisted troop voyages reserve physical convoys before supply
         // and trade receive their shared pool allocations.
+        let convoy_phase = crate::frame_profiler::phase("log.prep_convoys");
         self.military
             .naval
             .sync_transport_convoys(&mut self.military.logistics);
+        drop(convoy_phase);
         // Reconcile the logistics allocation before recalculating hub ranges:
         // toggles and occupied hubs release trucks, new hubs reserve available stock.
+        let truck_phase = crate::frame_profiler::phase("log.prep_trucks");
         self.military.logistics.reserve_trucks(
             &mut self.production,
             &self.world,
             &self.military.catalogue,
         );
+        drop(truck_phase);
         // Only genuine unfilled equipment/manpower requests consume rail/port capacity.
         // Taking the logistics state out prevents aliasing Warfare and its transport fields.
+        let reinf_phase = crate::frame_profiler::phase("log.prep_reinforcements");
         let mut logistics = std::mem::take(&mut self.military.logistics);
         logistics.prepare_reinforcements(&self.military, &self.production);
         self.military.logistics = logistics;
+        drop(reinf_phase);
         drop(phase);
         let control_revision = self.world.control_revision;
         let completed_day = self.clock.advance_one_hour();

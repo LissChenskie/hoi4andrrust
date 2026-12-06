@@ -172,6 +172,10 @@ pub struct LogisticsState {
     /// whole network on a cadence timer.
     #[serde(skip)]
     pub division_provinces: BTreeMap<u64, u32>,
+    /// Cached sea connectivity for the current blocked-sea set. Blockades change
+    /// rarely, so the graph search no longer runs on every incremental re-solve.
+    #[serde(skip)]
+    pub sea_cache: Option<(BTreeSet<u32>, BTreeMap<u32, usize>)>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -244,13 +248,37 @@ impl Flow {
         }
     }
 }
-fn controlled(w: &Warfare, world: &World, tag: &str, id: u32) -> bool {
-    world.controller_of_province(id).is_some_and(|owner| {
-        owner == tag
-            || (!w.at_war(tag, owner) && w.military_access.contains(&(tag.into(), owner.into())))
-    })
+/// Owners whose provinces this country may draw supply through. Building this
+/// once per country removes a pair of `String` allocations from every province
+/// and every BFS neighbour the old `military_access.contains(&(tag.into(), ...))`
+/// check performed while solving a network.
+fn allowed_owners<'a>(w: &'a Warfare, tag: &'a str) -> BTreeSet<&'a str> {
+    let mut owners = BTreeSet::from([tag]);
+    for (a, b) in &w.military_access {
+        let other = if a == tag {
+            b
+        } else if b == tag {
+            a
+        } else {
+            continue;
+        };
+        if !w.at_war(tag, other) {
+            owners.insert(other.as_str());
+        }
+    }
+    owners
 }
-fn reachable(w: &Warfare, world: &World, tag: &str, start: u32, hops: u32) -> BTreeMap<u32, u32> {
+fn controlled(world: &World, allowed: &BTreeSet<&str>, id: u32) -> bool {
+    world
+        .controller_of_province(id)
+        .is_some_and(|owner| allowed.contains(owner))
+}
+fn reachable(
+    world: &World,
+    allowed: &BTreeSet<&str>,
+    start: u32,
+    hops: u32,
+) -> BTreeMap<u32, u32> {
     let mut seen = BTreeMap::from([(start, 0)]);
     let mut q = VecDeque::from([start]);
     while let Some(v) = q.pop_front() {
@@ -260,7 +288,7 @@ fn reachable(w: &Warfare, world: &World, tag: &str, start: u32, hops: u32) -> BT
         }
         for e in world.geography.land_neighbors(v) {
             if e.kind == CrossingKind::Border
-                && controlled(w, world, tag, e.to)
+                && controlled(world, allowed, e.to)
                 && !seen.contains_key(&e.to)
             {
                 seen.insert(e.to, d + 1);
@@ -274,6 +302,9 @@ fn reachable(w: &Warfare, world: &World, tag: &str, start: u32, hops: u32) -> BT
 struct NetworkInputs<'a> {
     rules: &'a LogisticsRules,
     rails: &'a [RailSegment],
+    /// Provinces that can act as a transport node. Collected once per rebuild
+    /// instead of scanning every province condition inside each country solve.
+    supply_nodes: &'a [u32],
     sea_components: &'a BTreeMap<u32, usize>,
     motorized_hubs: &'a BTreeSet<u32>,
     reinforcement_requests: &'a BTreeMap<u64, f64>,
@@ -361,7 +392,8 @@ fn rebuild_country(
     let mut delivery = BTreeMap::new();
     let mut serviced = BTreeSet::new();
     let country = &inputs.countries[tag];
-    let Some(capital) = country.capital.filter(|&p| controlled(w, world, tag, p)) else {
+    let allowed = allowed_owners(w, tag);
+    let Some(capital) = country.capital.filter(|&p| controlled(world, &allowed, p)) else {
         return (delivery, serviced);
     };
     let units: Vec<_> = w
@@ -374,13 +406,13 @@ fn rebuild_country(
     let mut nodes = BTreeMap::new();
     // Only actual rail endpoints and hubs need transport nodes.
     nodes.insert(capital, flow.node());
-    for (&p, c) in &w.conditions {
-        if (c.supply_node || c.naval_base > 0) && controlled(w, world, tag, p) {
+    for &p in inputs.supply_nodes {
+        if controlled(world, &allowed, p) {
             nodes.entry(p).or_insert_with(|| flow.node());
         }
     }
     for e in inputs.rails {
-        if controlled(w, world, tag, e.from) && controlled(w, world, tag, e.to) {
+        if controlled(world, &allowed, e.from) && controlled(world, &allowed, e.to) {
             for p in [e.from, e.to] {
                 nodes.entry(p).or_insert_with(|| flow.node());
             }
@@ -479,7 +511,7 @@ fn rebuild_country(
                 0
             };
         hub_ranges.insert(p, range);
-        let reach = reachable(w, world, tag, p, range);
+        let reach = reachable(world, &allowed, p, range);
         let hub = flow.node();
         flow.add(n, hub, inputs.rules.hub_capacity);
         // The join is cheaper when it iterates whichever side is smaller:
@@ -526,9 +558,8 @@ fn rebuild_country(
         {
             let reach = hub_reach.entry(p).or_insert_with(|| {
                 reachable(
-                    w,
                     world,
-                    tag,
+                    &allowed,
                     p,
                     hub_ranges
                         .get(&p)
@@ -805,19 +836,28 @@ impl LogisticsState {
             return;
         }
         let mut requests = BTreeMap::new();
+        // A country's stockpile is identical for every division it owns, but the
+        // old loop rebuilt this map (allocating one `String` per model) once per
+        // division. Build it once per country and borrow the keys instead.
+        let mut stock_by_country: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
         for d in w
             .divisions
             .values()
             .filter(|d| !d.destroyed && d.battle.is_none())
         {
-            let mut stock_by_kind = BTreeMap::<String, u64>::new();
-            if let Some(stock) = production.country(&d.country) {
-                for (id, &quantity) in &stock.model_stockpile {
-                    if let Some(model) = w.catalogue.equipment.get(id) {
-                        *stock_by_kind.entry(model.archetype.clone()).or_default() += quantity;
+            let stock_by_kind = stock_by_country
+                .entry(d.country.as_str())
+                .or_insert_with(|| {
+                    let mut by_kind = BTreeMap::new();
+                    if let Some(stock) = production.country(&d.country) {
+                        for (id, &quantity) in &stock.model_stockpile {
+                            if let Some(model) = w.catalogue.equipment.get(id) {
+                                *by_kind.entry(model.archetype.as_str()).or_default() += quantity;
+                            }
+                        }
                     }
-                }
-            }
+                    by_kind
+                });
             let mut equipment = 0_u64;
             for (kind, &needed) in &d.derived.equipment {
                 let carried: u64 = d
@@ -833,7 +873,7 @@ impl LogisticsState {
                     .sum();
                 let deficit = (needed.ceil().max(0.) as u64).saturating_sub(carried);
                 equipment = equipment
-                    .saturating_add(deficit.min(stock_by_kind.get(kind).copied().unwrap_or(0)));
+                    .saturating_add(deficit.min(stock_by_kind.get(kind.as_str()).copied().unwrap_or(0)));
             }
             let people_needed = (d.derived.stats.manpower.ceil().max(0.) as u64)
                 .saturating_sub(u64::from(d.manpower));
@@ -848,22 +888,24 @@ impl LogisticsState {
                 if let Some(template) = army.templates.get(&d.template) {
                     if let Some(stock) = production.country(&d.country) {
                         for kind in d.derived.equipment.keys() {
-                            let preferred = template
+                            // Borrow the preferred model instead of cloning its id
+                            // for every kind of every division every hour.
+                            let preferred: Option<&str> = template
                                 .equipment_preferences
                                 .get(kind)
-                                .cloned()
+                                .map(|id| id.as_str())
                                 .or_else(|| {
                                     w.catalogue
                                         .best_equipment(kind, &army.modifiers)
-                                        .map(|model| model.id.clone())
+                                        .map(|model| model.id.as_str())
                                 });
                             let Some(preferred) = preferred else {
                                 continue;
                             };
-                            if !w.catalogue.equipment_available(&preferred, &army.modifiers) {
+                            if !w.catalogue.equipment_available(preferred, &army.modifiers) {
                                 continue;
                             }
-                            let Some(model) = w.catalogue.equipment.get(&preferred) else {
+                            let Some(model) = w.catalogue.equipment.get(preferred) else {
                                 continue;
                             };
                             if model.archetype != *kind {
@@ -889,7 +931,7 @@ impl LogisticsState {
                                 .sum();
                             upgrades =
                                 upgrades.saturating_add(obsolete.min(
-                                    stock.model_stockpile.get(&preferred).copied().unwrap_or(0),
+                                    stock.model_stockpile.get(preferred).copied().unwrap_or(0),
                                 ));
                         }
                     }
@@ -949,10 +991,31 @@ impl LogisticsState {
         if targets.is_empty() {
             return;
         }
-        let sea_components = sea_components(world, &self.blocked_sea);
+        let sea_phase = crate::frame_profiler::phase("log.sea");
+        if self
+            .sea_cache
+            .as_ref()
+            .map_or(true, |(blocked, _)| blocked != &self.blocked_sea)
+        {
+            let computed = sea_components(world, &self.blocked_sea);
+            self.sea_cache = Some((self.blocked_sea.clone(), computed));
+        }
+        let sea_components = &self
+            .sea_cache
+            .as_ref()
+            .expect("sea cache filled above")
+            .1;
+        drop(sea_phase);
+        let supply_nodes: Vec<u32> = w
+            .conditions
+            .iter()
+            .filter(|(_, c)| c.supply_node || c.naval_base > 0)
+            .map(|(&p, _)| p)
+            .collect();
         let inputs = NetworkInputs {
             rules: &self.rules,
             rails: &self.rails,
+            supply_nodes: &supply_nodes,
             sea_components: &sea_components,
             motorized_hubs: &self.motorized_hubs,
             reinforcement_requests: &self.reinforcement_requests,
@@ -968,15 +1031,18 @@ impl LogisticsState {
                 *out = Some(rebuild_country(w, world, &inputs, tag));
             },
         );
+        // Drop every re-solved country's previous allocation in one pass. Doing
+        // `retain` once per country rescanned the whole delivery/serviced maps
+        // for each dirty tag, which became O(countries × divisions) in a big war.
+        let dirty: BTreeSet<&str> = jobs.iter().map(|(tag, _)| tag.as_str()).collect();
+        self.delivery.retain(|id, _| {
+            w.divisions
+                .get(id)
+                .is_some_and(|d| !d.destroyed && !dirty.contains(d.country.as_str()))
+        });
+        self.serviced
+            .retain(|(country, _)| !dirty.contains(country.as_str()));
         for (tag, result) in jobs {
-            // Drop this country's previous allocation (and destroyed units)
-            // before merging the new one.
-            self.delivery.retain(|id, _| {
-                w.divisions
-                    .get(id)
-                    .is_some_and(|d| !d.destroyed && d.country != *tag)
-            });
-            self.serviced.retain(|(country, _)| country != tag);
             let (delivered, reachable) = result.expect("every requested country is solved once");
             self.delivery.extend(delivered);
             for province in reachable {
@@ -1057,6 +1123,7 @@ impl LogisticsState {
             return;
         }
         self.last_hour = Some(hour);
+        let solve_phase = crate::frame_profiler::phase("log.solve");
         if self.dispatch_schema < 2 {
             self.network_key = None;
             self.dispatch_schema = 2;
@@ -1078,12 +1145,13 @@ impl LogisticsState {
         let stored_revision = self.network_key.map(|key| key.0);
         let stale_snapshot = control_changed && self.control_snapshot_revision != stored_revision;
         // War/access/infrastructure changes are not captured by control or unit
-        // movement, so keep a periodic safety refresh. It runs on every fourth
-        // cadence boundary (24 h by default) instead of on every boundary, which
-        // removed the recurring ~100 ms hitch every 6 h.
+        // movement, so keep a periodic safety refresh. Every input that actually
+        // changes the network now invalidates or dirties it explicitly, so this
+        // belt-and-suspenders pass runs once a game week (every 28th 6 h cadence)
+        // instead of nightly; a nightly single-hour full solve was the p95 spike.
         let safety = self
             .network_key
-            .is_some_and(|(_, prev)| interval_key != prev && interval_key % 4 == 0);
+            .is_some_and(|(_, prev)| interval_key != prev && interval_key % 28 == 0);
         let full = self.network_key.is_none() || stale_snapshot || safety;
         if full {
             self.rebuild(w, world);
@@ -1106,10 +1174,12 @@ impl LogisticsState {
         if full || control_changed || self.network_key.map(|key| key.1) != Some(interval_key) {
             self.network_key = Some((world.control_revision, interval_key));
         }
+        drop(solve_phase);
         self.divisions
             .retain(|id, _| w.divisions.get(id).is_some_and(|d| !d.destroyed));
         self.reinforcement_credit
             .retain(|id, _| w.divisions.get(id).is_some_and(|d| !d.destroyed));
+        let fuel_phase = crate::frame_profiler::phase("log.fuel");
         for (tag, c) in &mut self.countries {
             let refineries = world
                 .country_economy(tag)
@@ -1137,7 +1207,9 @@ impl LogisticsState {
             c.fuel = (c.fuel + income).min(c.fuel_capacity);
             c.fuel_used_last_hour = 0.;
         }
+        drop(fuel_phase);
         // Fuel rationing is proportional across all divisions, independent of IDs.
+        let fueldiv_phase = crate::frame_profiler::phase("log.fueldiv");
         let mut fuel_requests = BTreeMap::<String, f64>::new();
         for d in w.divisions.values().filter(|d| !d.destroyed) {
             let active = d.battle.is_some()
@@ -1185,10 +1257,14 @@ impl LogisticsState {
                 )
             })
             .collect();
+        drop(fueldiv_phase);
+        let local_phase = crate::frame_profiler::phase("log.local");
         self.local_counts.clear();
         for d in w.divisions.values().filter(|d| !d.destroyed) {
             *self.local_counts.entry(d.province).or_default() += 1;
         }
+        drop(local_phase);
+        let perdiv_phase = crate::frame_profiler::phase("log.perdiv");
         let mut dirty = Vec::new();
         for d in w.divisions.values_mut().filter(|d| !d.destroyed) {
             let (supply_request, fuel_request) = self.dispatch_parts(d);
@@ -1199,7 +1275,10 @@ impl LogisticsState {
                 .unwrap_or(0.);
             let total_request =
                 supply_request + fuel_request * self.rules.fuel_transport_weight + cargo_request;
-            let delivered = if self.serviced.contains(&(d.country.clone(), d.province)) {
+            // One allocation-free-in-practice lookup per division/hour instead of
+            // cloning the country tag at every use below.
+            let serviced = self.serviced.contains(&(d.country.clone(), d.province));
+            let delivered = if serviced {
                 self.delivery
                     .get(&d.id)
                     .copied()
@@ -1248,14 +1327,18 @@ impl LogisticsState {
             } else {
                 1.
             };
-            s.reason = if s.received + 1e-8 >= demand {
+            let reason = if s.received + 1e-8 >= demand {
                 "доставка достаточна"
-            } else if self.serviced.contains(&(d.country.clone(), d.province)) {
+            } else if serviced {
                 "пропускная способность / дальность хаба"
             } else {
                 "нет пути к столице / порту"
+            };
+            // Only allocate when the text actually changes; steady-state
+            // divisions keep the same reason hour after hour.
+            if s.reason != reason {
+                s.reason = reason.into();
             }
-            .into();
             let active = d.battle.is_some()
                 || d.destination.is_some()
                 || matches!(d.order, DivisionOrder::Train { .. });
@@ -1266,7 +1349,7 @@ impl LogisticsState {
                     self.rules.idle_fuel_factor
                 };
             let fuel_cap = d.derived.stats.fuel.max(0.) / 24. * self.rules.fuel_reserve_hours;
-            if self.serviced.contains(&(d.country.clone(), d.province)) {
+            if serviced {
                 let take = (fuel_cap - s.fuel + use_fuel)
                     .max(0.)
                     .min(fuel_request / 24. * transport_fraction)
@@ -1341,7 +1424,9 @@ impl LogisticsState {
                 dirty.push(d.id);
             }
         }
+        drop(perdiv_phase);
         // Attrition never directly kills manpower. Actual surviving models recalculate attack etc.
+        let reagg_phase = crate::frame_profiler::phase("log.reagg");
         for id in dirty {
             let d = &mut w.divisions.get_mut(&id).unwrap();
             if let Some(a) = w.countries.get(&d.country) {
@@ -1352,6 +1437,7 @@ impl LogisticsState {
                 }
             }
         }
+        drop(reagg_phase);
     }
 }
 

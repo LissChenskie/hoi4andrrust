@@ -120,26 +120,57 @@ impl GameState {
 
     pub fn toggle_pause(&mut self) {
         self.paused = !self.paused;
-    }
-
-    pub fn set_speed(&mut self, speed: u8) {
-        self.speed = speed.clamp(1, 5);
-    }
-
-    /// Schedule whole hours, without advancing the calendar ahead of simulation.
-    /// The session consumes these in order, committing each hour and midnight once.
-    pub fn accumulate_hours(&mut self, delta_seconds: f32) -> u32 {
-        if self.paused || !delta_seconds.is_finite() || delta_seconds <= 0.0 {
-            return 0;
+        if self.paused {
+            // A pause must stop time at the moment it is pressed. Keeping the
+            // scheduled-but-unrun hours would fast-forward them on resume.
+            self.accumulator = 0.0;
         }
+    }
 
-        let speed_multiplier = match self.speed {
+    /// Game hours the selected speed asks for per real second.
+    pub fn hours_per_second(&self) -> f64 {
+        Self::speed_multiplier(self.speed) * f64::from(Self::HOURS_PER_DAY)
+            / f64::from(Self::SECONDS_PER_DAY)
+    }
+
+    fn speed_multiplier(speed: u8) -> f64 {
+        match speed {
             1 => 1.0,
             2 => 2.0,
             3 => 4.0,
             4 => 8.0,
             _ => 16.0,
-        };
+        }
+    }
+
+    pub fn set_speed(&mut self, speed: u8) {
+        let next = speed.clamp(1, 5);
+        if next < self.speed {
+            // Slowing down must take effect immediately. Without this cap, hours
+            // queued while the CPU could not keep up at the old speed were burned
+            // at the new speed, making the game run far faster than selected.
+            let one_frame = Self::speed_multiplier(next) * f64::from(Self::HOURS_PER_DAY)
+                / f64::from(Self::SECONDS_PER_DAY)
+                / 60.0;
+            self.accumulator = self.accumulator.min(one_frame);
+        }
+        self.speed = next;
+    }
+
+    /// Schedule whole hours, without advancing the calendar ahead of simulation.
+    /// The session consumes these in order, committing each hour and midnight once.
+    pub fn accumulate_hours(&mut self, delta_seconds: f32) -> u32 {
+        if self.paused {
+            // Time does not advance while paused, and hours left over from
+            // before the pause must not be replayed on resume.
+            self.accumulator = 0.0;
+            return 0;
+        }
+        if !delta_seconds.is_finite() || delta_seconds <= 0.0 {
+            return 0;
+        }
+
+        let speed_multiplier = Self::speed_multiplier(self.speed);
         // Keep existing days/second at each speed. Hourly precision does not
         // make the campaign 24 times slower. Retain bounded unfinished work.
         self.accumulator = (self.accumulator
@@ -371,24 +402,62 @@ mod tests {
     }
 
     #[test]
-    fn large_frame_spikes_keep_bounded_backlog_and_pause_it() {
+    fn each_speed_asks_for_its_documented_hours_per_second() {
+        // 1/2/4/8/16 game days per real second at 24 h per day.
+        for (speed, expected) in [(1, 24.0), (2, 48.0), (3, 96.0), (4, 192.0), (5, 384.0)] {
+            let mut game = GameState::default();
+            game.paused = false;
+            game.set_speed(speed);
+            assert_eq!(game.hours_per_second(), expected);
+            // A full second split into 60 frames must schedule that many hours,
+            // independent of how the remainder is carried between frames.
+            let mut total = 0_u32;
+            for _ in 0..60 {
+                total += game.accumulate_hours(1.0 / 60.0);
+            }
+            assert!(
+                (f64::from(total) - expected).abs() <= 1.0,
+                "speed {speed}: scheduled {total} h in one second, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_frame_spikes_keep_bounded_backlog() {
         let mut game = GameState::default();
         game.paused = false;
         game.set_speed(5);
         assert_eq!(consume(&mut game, 100.0), 192);
-        game.paused = true;
-        assert_eq!(consume(&mut game, 0.01), 0);
+        assert_eq!(game.elapsed_hours, 192);
+        // A 100 s hitch is clamped to one real second (384 h at speed 5);
+        // the 192 hours that did not fit in this frame stayed queued.
+        assert_eq!(game.backlog_hours(), 192.0);
+    }
+
+    #[test]
+    fn pausing_discards_queued_hours_so_resume_does_not_fast_forward() {
+        let mut game = GameState::default();
         game.paused = false;
-        assert_eq!(consume(&mut game, 0.01), 192);
-        assert_eq!(game.elapsed_hours, 384);
-        assert_eq!(
-            game.date,
-            GameDate {
-                year: 1936,
-                month: 1,
-                day: 17
-            }
-        );
+        game.set_speed(5);
+        assert_eq!(game.accumulate_hours(0.1), 38);
+        game.toggle_pause();
+        assert_eq!(game.backlog_hours(), 0.0);
+        game.toggle_pause();
+        assert_eq!(game.accumulate_hours(0.01), 3);
+    }
+
+    #[test]
+    fn slowing_down_does_not_burn_hours_queued_at_a_higher_speed() {
+        let mut game = GameState::default();
+        game.paused = false;
+        game.set_speed(5);
+        assert_eq!(game.accumulate_hours(0.5), 192);
+        game.return_hours(180);
+        assert!(game.backlog_hours() >= 180.0);
+        game.set_speed(1);
+        let one_frame = 24.0 / 60.0;
+        assert!(game.backlog_hours() <= one_frame + 1e-9);
+        assert_eq!(game.accumulate_hours(0.01), 0);
     }
 
     #[test]

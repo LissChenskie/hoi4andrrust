@@ -3281,6 +3281,10 @@ async fn game_main() {
         None
     };
 
+    let mut speed_probe_at = std::time::Instant::now();
+    let mut speed_probe_hours = session.clock.elapsed_hours;
+    let mut speed_probe_frames = 0u32;
+
     loop {
         if is_key_pressed(KeyCode::F3) {
             perf.toggle();
@@ -4344,6 +4348,37 @@ async fn game_main() {
         screen = next_screen;
         hoi_ui::draw_tooltips();
         perf.end_frame();
+        if perf.enabled {
+            // Opt-in speed audit: every two real seconds compare simulated
+            // game-hours with the selected speed. This catches a clock that
+            // fast-forwards queued hours or runs at the wrong multiplier.
+            speed_probe_frames += 1;
+            let elapsed = speed_probe_at.elapsed().as_secs_f64();
+            if elapsed >= 2.0 {
+                let hours = session.clock.elapsed_hours;
+                let simulated = hours.saturating_sub(speed_probe_hours) as f64;
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("perf.log")
+                {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        file,
+                        "--- speed {:.1} h/s (target {:.1}) fps {:.1} backlog {:.1} h paused {} at {}",
+                        simulated / elapsed,
+                        session.clock.hours_per_second(),
+                        f64::from(speed_probe_frames) / elapsed,
+                        session.clock.backlog_hours(),
+                        session.clock.paused,
+                        session.clock.display()
+                    );
+                }
+                speed_probe_at = std::time::Instant::now();
+                speed_probe_hours = hours;
+                speed_probe_frames = 0;
+            }
+        }
         if perf.enabled {
             for (i, line) in perf.report().iter().enumerate() {
                 draw_text(line, 8.0, 18.0 + 16.0 * i as f32, 18.0, YELLOW);

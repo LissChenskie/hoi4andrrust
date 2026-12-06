@@ -1691,6 +1691,12 @@ impl Warfare {
             for (archetype, needed) in needs {
                 let actual = actual_by_archetype.get(&archetype).copied().unwrap_or(0);
                 let mut deficit = (needed.ceil() as u64).saturating_sub(actual);
+                // A division that already carries enough of this archetype, or
+                // that has no transport budget left, cannot take anything. Do not
+                // build and sort the candidate model list in that common case.
+                if deficit == 0 || (cargo_limited && cargo <= 0.0) {
+                    continue;
+                }
                 let mut models: Vec<_> = stock
                     .keys()
                     .filter_map(|model| {
@@ -3189,8 +3195,18 @@ impl Warfare {
             .filter(|(_, b)| b.outcome.is_none())
             .map(|(id, _)| *id)
             .collect();
-        // Cloning every country's modifiers is only needed by `battle.step`.
-        let modifiers = if battle_ids.is_empty() {
+        // `battle.step` reads this map only when it chooses a new tactic, which
+        // happens every `tactic_hours` hours (and on a battle's first hour), not
+        // on every war hour. Cloning all countries' modifier sets each hour was
+        // pure overhead between tactic refreshes.
+        let tactic_hours = self.catalogue.rules.tactic_hours.max(1);
+        let tactic_due = battle_ids.iter().any(|id| {
+            self.battles.get(id).is_some_and(|b| {
+                let next = b.elapsed_hours + 1;
+                next == 1 || (next - 1) % tactic_hours == 0
+            })
+        });
+        let modifiers = if battle_ids.is_empty() || !tactic_due {
             Default::default()
         } else {
             self.countries
@@ -3290,11 +3306,11 @@ impl Warfare {
         drop(ph);
         let _ph = crate::frame_profiler::phase("sim.war.control_refresh");
         if world.control_revision != initial_control_revision {
-            let mut logistics = std::mem::take(&mut self.logistics);
-            if logistics.enabled {
-                logistics.refresh_network(self, world);
-            }
-            self.logistics = logistics;
+            // Combat changed a province's controller this hour. The next
+            // logistics tick sees the new revision and re-solves only the
+            // affected countries; forcing a full network rebuild here (and
+            // clearing `network_key`, which forced another full rebuild next
+            // hour) duplicated the whole solve every war hour.
             self.fronts.active_orders = self.plans.active_divisions();
             let mut fronts = std::mem::take(&mut self.fronts);
             self.automatic_order = true;
