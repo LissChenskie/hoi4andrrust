@@ -836,6 +836,46 @@ impl LogisticsState {
             return;
         }
         let mut requests = BTreeMap::new();
+        // Resolving a template's preferred model scans the whole equipment
+        // catalogue. That result depends only on the country/template pair, so
+        // compute it once per pair per hour instead of once per division/kind.
+        let mut preferences_by_template: BTreeMap<(String, String), BTreeMap<String, String>> =
+            BTreeMap::new();
+        {
+            let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+            for d in w
+                .divisions
+                .values()
+                .filter(|d| !d.destroyed && d.battle.is_none())
+            {
+                if !seen.insert((d.country.as_str(), d.template.as_str())) {
+                    continue;
+                }
+                let Some(army) = w.countries.get(&d.country) else {
+                    continue;
+                };
+                let Some(template) = army.templates.get(&d.template) else {
+                    continue;
+                };
+                let mut preferences = BTreeMap::new();
+                for kind in d.derived.equipment.keys() {
+                    let preferred = template
+                        .equipment_preferences
+                        .get(kind)
+                        .cloned()
+                        .or_else(|| {
+                            w.catalogue
+                                .best_equipment(kind, &army.modifiers)
+                                .map(|model| model.id.clone())
+                        });
+                    if let Some(preferred) = preferred {
+                        preferences.insert(kind.clone(), preferred);
+                    }
+                }
+                preferences_by_template
+                    .insert((d.country.clone(), d.template.clone()), preferences);
+            }
+        }
         // A country's stockpile is identical for every division it owns, but the
         // old loop rebuilt this map (allocating one `String` per model) once per
         // division. Build it once per country and borrow the keys instead.
@@ -884,56 +924,44 @@ impl LogisticsState {
             // Upgrading a fully equipped division also sends new models from
             // the stockpile; those replacements must occupy transport capacity.
             let mut upgrades = 0_u64;
+            let preference_key = (d.country.clone(), d.template.clone());
             if let Some(army) = w.countries.get(&d.country) {
-                if let Some(template) = army.templates.get(&d.template) {
-                    if let Some(stock) = production.country(&d.country) {
-                        for kind in d.derived.equipment.keys() {
-                            // Borrow the preferred model instead of cloning its id
-                            // for every kind of every division every hour.
-                            let preferred: Option<&str> = template
-                                .equipment_preferences
-                                .get(kind)
-                                .map(|id| id.as_str())
-                                .or_else(|| {
-                                    w.catalogue
-                                        .best_equipment(kind, &army.modifiers)
-                                        .map(|model| model.id.as_str())
-                                });
-                            let Some(preferred) = preferred else {
-                                continue;
-                            };
-                            if !w.catalogue.equipment_available(preferred, &army.modifiers) {
-                                continue;
-                            }
-                            let Some(model) = w.catalogue.equipment.get(preferred) else {
-                                continue;
-                            };
-                            if model.archetype != *kind {
-                                continue;
-                            }
-                            let obsolete: u64 = d
-                                .equipment
-                                .iter()
-                                .filter_map(|(id, &n)| {
-                                    w.catalogue
-                                        .equipment
-                                        .get(id)
-                                        .filter(|old| {
-                                            old.archetype == *kind
-                                                && old.id != preferred
-                                                && (template
-                                                    .equipment_preferences
-                                                    .contains_key(kind)
-                                                    || old.year < model.year)
-                                        })
-                                        .map(|_| u64::from(n))
-                                })
-                                .sum();
-                            upgrades =
-                                upgrades.saturating_add(obsolete.min(
-                                    stock.model_stockpile.get(preferred).copied().unwrap_or(0),
-                                ));
+                if let (Some(template), Some(preferences), Some(stock)) = (
+                    army.templates.get(&d.template),
+                    preferences_by_template.get(&preference_key),
+                    production.country(&d.country),
+                ) {
+                    for (kind, preferred) in preferences {
+                        if !w.catalogue.equipment_available(preferred, &army.modifiers) {
+                            continue;
                         }
+                        let Some(model) = w.catalogue.equipment.get(preferred) else {
+                            continue;
+                        };
+                        if model.archetype != *kind {
+                            continue;
+                        }
+                        let obsolete: u64 = d
+                            .equipment
+                            .iter()
+                            .filter_map(|(id, &n)| {
+                                w.catalogue
+                                    .equipment
+                                    .get(id)
+                                    .filter(|old| {
+                                        old.archetype == *kind
+                                            && old.id != preferred.as_str()
+                                            && (template
+                                                .equipment_preferences
+                                                .contains_key(kind)
+                                                || old.year < model.year)
+                                    })
+                                    .map(|_| u64::from(n))
+                            })
+                            .sum();
+                        upgrades = upgrades.saturating_add(obsolete.min(
+                            stock.model_stockpile.get(preferred).copied().unwrap_or(0),
+                        ));
                     }
                 }
             }

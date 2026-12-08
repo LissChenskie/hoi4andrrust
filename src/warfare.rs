@@ -1352,11 +1352,33 @@ impl Warfare {
         let Some(d) = self.divisions.get_mut(&id).filter(|d| !d.destroyed) else {
             return false;
         };
-        let mut remaining: BTreeMap<_, _> = d
+        // Most divisions are exactly at strength, so there is nothing to return.
+        // Detect that with a cheap per-archetype total before building the
+        // requirement map and sorting every carried model by year.
+        let mut carried: BTreeMap<&str, u64> = BTreeMap::new();
+        for (model, n) in &d.equipment {
+            if let Some(e) = self.catalogue.equipment.get(model) {
+                *carried.entry(e.archetype.as_str()).or_default() += u64::from(*n);
+            }
+        }
+        let surplus = carried.iter().any(|(archetype, &actual)| {
+            let needed = d
+                .derived
+                .equipment
+                .get(*archetype)
+                .map_or(0.0, |v| v.ceil().max(0.0));
+            actual > needed as u64
+        });
+        if !surplus {
+            return false;
+        }
+        // Borrow the archetype keys instead of cloning a `String` per archetype
+        // for every division, every day.
+        let mut remaining: BTreeMap<&str, u64> = d
             .derived
             .equipment
             .iter()
-            .map(|(k, v)| (k.clone(), v.ceil().max(0.0) as u64))
+            .map(|(k, v)| (k.as_str(), v.ceil().max(0.0) as u64))
             .collect();
         let mut models: Vec<_> = d
             .equipment
@@ -1367,7 +1389,7 @@ impl Warfare {
         let mut changed = false;
         for def in models {
             let quantity = d.equipment.get_mut(&def.id).unwrap();
-            let needed = remaining.entry(def.archetype.clone()).or_default();
+            let needed = remaining.entry(def.archetype.as_str()).or_default();
             let keep = (*needed).min(u64::from(*quantity)) as u32;
             let returned = *quantity - keep;
             *needed -= u64::from(keep);
@@ -1382,6 +1404,7 @@ impl Warfare {
                 *stock = stock.saturating_add(u64::from(returned));
             }
         }
+        drop(remaining);
         d.equipment.retain(|_, n| *n > 0);
         let surplus = d
             .manpower
@@ -1409,7 +1432,12 @@ impl Warfare {
     }
     /// Swap older/less-preferred models for preferred ones when stock exists.
     /// Returns whether the division's inventory changed.
-    fn refit_preferred_equipment(&mut self, id: u64, production: &mut ProductionState) -> bool {
+    fn refit_preferred_equipment(
+        &mut self,
+        id: u64,
+        production: &mut ProductionState,
+        preferences_by_template: &BTreeMap<(String, String), BTreeMap<String, String>>,
+    ) -> bool {
         let limited = self.logistics.enabled && self.logistics.last_hour.is_some();
         let unit_cost = self.logistics.rules.equipment_transport_weight.max(1e-9);
         let mut cargo = if limited {
@@ -1420,6 +1448,16 @@ impl Warfare {
                 .unwrap_or(0.)
         } else {
             f64::INFINITY
+        };
+        let Some(key) = self
+            .divisions
+            .get(&id)
+            .map(|d| (d.country.clone(), d.template.clone()))
+        else {
+            return false;
+        };
+        let Some(preferences) = preferences_by_template.get(&key) else {
+            return false;
         };
         let Some(d) = self
             .divisions
@@ -1435,24 +1473,8 @@ impl Warfare {
             return false;
         };
         let stock = &mut production.country_mut(&d.country).model_stockpile;
-        let preferences: BTreeMap<_, _> = d
-            .derived
-            .equipment
-            .keys()
-            .filter_map(|kind| {
-                t.equipment_preferences
-                    .get(kind)
-                    .cloned()
-                    .or_else(|| {
-                        self.catalogue
-                            .best_equipment(kind, &army.modifiers)
-                            .map(|e| e.id.clone())
-                    })
-                    .map(|id| (kind.clone(), id))
-            })
-            .collect();
         let mut changed = false;
-        for (archetype, preferred) in &preferences {
+        for (archetype, preferred) in preferences {
             if !self
                 .catalogue
                 .equipment_available(preferred, &army.modifiers)
@@ -1627,7 +1649,51 @@ impl Warfare {
             })
             .fold(1.0, f64::min)
     }
+    /// Preferred equipment model per archetype for every country/template pair
+    /// that currently has an idle division. `best_equipment` scans the whole
+    /// catalogue, so resolving this once per pair (not per division per day)
+    /// removes a large share of the daily reinforcement cost.
+    fn preferred_models_by_template(
+        &self,
+    ) -> BTreeMap<(String, String), BTreeMap<String, String>> {
+        let mut cache = BTreeMap::new();
+        let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for d in self
+            .divisions
+            .values()
+            .filter(|d| !d.destroyed && d.battle.is_none())
+        {
+            if !seen.insert((d.country.as_str(), d.template.as_str())) {
+                continue;
+            }
+            let Some(army) = self.countries.get(&d.country) else {
+                continue;
+            };
+            let Some(template) = army.templates.get(&d.template) else {
+                continue;
+            };
+            let mut preferences = BTreeMap::new();
+            for kind in d.derived.equipment.keys() {
+                let preferred = template
+                    .equipment_preferences
+                    .get(kind)
+                    .cloned()
+                    .or_else(|| {
+                        self.catalogue
+                            .best_equipment(kind, &army.modifiers)
+                            .map(|model| model.id.clone())
+                    });
+                if let Some(preferred) = preferred {
+                    preferences.insert(kind.clone(), preferred);
+                }
+            }
+            cache.insert((d.country.clone(), d.template.clone()), preferences);
+        }
+        cache
+    }
+
     pub fn replenish(&mut self, production: &mut ProductionState) {
+        let preferences_by_template = self.preferred_models_by_template();
         let ids: Vec<_> = self.divisions.keys().copied().collect();
         for id in ids {
             // Older direct-call test fixtures with the solver disabled retain their
@@ -1652,7 +1718,7 @@ impl Warfare {
                 continue;
             }
             let structural = self.return_surplus(id, production)
-                | self.refit_preferred_equipment(id, production);
+                | self.refit_preferred_equipment(id, production, &preferences_by_template);
             // Model upgrades consume the same budget before unfilled models.
             if cargo_limited {
                 cargo = self
@@ -1673,28 +1739,39 @@ impl Warfare {
             let before = self
                 .equipment_fraction(d)
                 .min(f64::from(d.manpower) / d.derived.stats.manpower.max(1.0));
-            let needs = d.derived.equipment.clone();
-            // Count the current inventory per archetype once instead of cloning
-            // `d.equipment` and rescanning it for every archetype.
-            let mut actual_by_archetype: BTreeMap<String, u64> = BTreeMap::new();
-            for (model, n) in &d.equipment {
-                if let Some(e) = self.catalogue.equipment.get(model) {
-                    *actual_by_archetype.entry(e.archetype.clone()).or_default() +=
-                        u64::from(*n);
+            // Only the arches with a real deficit need a candidate list. Cloning
+            // the whole required-equipment map for every division every day was
+            // pure allocation in the common "fully equipped" case.
+            let needs: Vec<(String, u64)> = {
+                let mut actual_by_archetype: BTreeMap<&str, u64> = BTreeMap::new();
+                for (model, n) in &d.equipment {
+                    if let Some(e) = self.catalogue.equipment.get(model) {
+                        *actual_by_archetype.entry(e.archetype.as_str()).or_default() +=
+                            u64::from(*n);
+                    }
                 }
-            }
+                d.derived
+                    .equipment
+                    .iter()
+                    .filter_map(|(kind, needed)| {
+                        let actual = actual_by_archetype
+                            .get(kind.as_str())
+                            .copied()
+                            .unwrap_or(0);
+                        let deficit = (needed.ceil().max(0.0) as u64).saturating_sub(actual);
+                        (deficit > 0).then(|| (kind.clone(), deficit))
+                    })
+                    .collect()
+            };
             let max_manpower = d.derived.stats.manpower.ceil() as u32;
             let old_manpower = d.manpower;
             let stock = &mut production.country_mut(&tag).model_stockpile;
             let d = self.divisions.get_mut(&id).unwrap();
             let mut equipment_taken = false;
-            for (archetype, needed) in needs {
-                let actual = actual_by_archetype.get(&archetype).copied().unwrap_or(0);
-                let mut deficit = (needed.ceil() as u64).saturating_sub(actual);
-                // A division that already carries enough of this archetype, or
-                // that has no transport budget left, cannot take anything. Do not
-                // build and sort the candidate model list in that common case.
-                if deficit == 0 || (cargo_limited && cargo <= 0.0) {
+            for (archetype, mut deficit) in needs {
+                // A division that has no transport budget left cannot take
+                // anything. Do not build and sort the candidate model list.
+                if cargo_limited && cargo <= 0.0 {
                     continue;
                 }
                 let mut models: Vec<_> = stock
