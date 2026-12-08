@@ -83,7 +83,8 @@ pub struct GameState {
     pub hour: u8,
     pub elapsed_hours: u64,
     pub paused: bool,
-    /// Simulation speed: one in-game day every SECONDS_PER_DAY / speed real seconds.
+    /// Simulation speed 1..=5. Follows HOI4's `GAME_SPEED_SECONDS`
+    /// (seconds per in-game hour) instead of an arbitrary day multiplier.
     pub speed: u8,
     #[serde(skip)]
     accumulator: f64,
@@ -103,7 +104,6 @@ impl Default for GameState {
 }
 
 impl GameState {
-    pub const SECONDS_PER_DAY: f32 = 1.0;
     /// Limit catch-up after backgrounding the game. Work beyond one real
     /// second of lag is deliberately discarded instead of freezing the UI.
     pub const MAX_FRAME_DELTA: f32 = 1.0;
@@ -111,6 +111,11 @@ impl GameState {
     pub const HOURS_PER_DAY: u32 = 24;
     pub const MAX_HOURLY_TICKS_PER_FRAME: u32 = 192;
     pub const MAX_BACKLOG_HOURS: f64 = 768.0;
+    /// HOI4 marks its top speed as unbounded (`GAME_SPEED_SECONDS` ends in 0.0).
+    /// We request far more hours than any machine can simulate and let the
+    /// per-frame budget cap the throughput, which reproduces the "as fast as
+    /// the CPU allows" behaviour of the original game.
+    pub const UNBOUNDED_HOURS_PER_SECOND: f64 = 384.0;
     /// Hard wall-clock ceiling for simulation work inside one rendered frame.
     /// At high speed the campaign can queue hundreds of hours; processing all
     /// of them in one frame froze the UI for tens of seconds. Unfinished hours
@@ -129,17 +134,19 @@ impl GameState {
 
     /// Game hours the selected speed asks for per real second.
     pub fn hours_per_second(&self) -> f64 {
-        Self::speed_multiplier(self.speed) * f64::from(Self::HOURS_PER_DAY)
-            / f64::from(Self::SECONDS_PER_DAY)
+        Self::hours_per_second_at(self.speed)
     }
 
-    fn speed_multiplier(speed: u8) -> f64 {
+    /// Seconds per in-game hour at each speed, exactly as in HOI4's
+    /// `GAME_SPEED_SECONDS = { 2.0, 0.5, 0.2, 0.1, 0.0 }`: 0.5, 2, 5 and 10
+    /// hours per real second for levels 1-4, unbound at level 5.
+    fn hours_per_second_at(speed: u8) -> f64 {
         match speed {
-            1 => 1.0,
+            1 => 0.5,
             2 => 2.0,
-            3 => 4.0,
-            4 => 8.0,
-            _ => 16.0,
+            3 => 5.0,
+            4 => 10.0,
+            _ => Self::UNBOUNDED_HOURS_PER_SECOND,
         }
     }
 
@@ -149,9 +156,7 @@ impl GameState {
             // Slowing down must take effect immediately. Without this cap, hours
             // queued while the CPU could not keep up at the old speed were burned
             // at the new speed, making the game run far faster than selected.
-            let one_frame = Self::speed_multiplier(next) * f64::from(Self::HOURS_PER_DAY)
-                / f64::from(Self::SECONDS_PER_DAY)
-                / 60.0;
+            let one_frame = Self::hours_per_second_at(next) / 60.0;
             self.accumulator = self.accumulator.min(one_frame);
         }
         self.speed = next;
@@ -170,15 +175,11 @@ impl GameState {
             return 0;
         }
 
-        let speed_multiplier = Self::speed_multiplier(self.speed);
-        // Keep existing days/second at each speed. Hourly precision does not
-        // make the campaign 24 times slower. Retain bounded unfinished work.
+        let hours_per_second = Self::hours_per_second_at(self.speed);
+        // Retain bounded unfinished work so a slow frame does not lose time.
         self.accumulator = (self.accumulator
-            + f64::from(delta_seconds.min(Self::MAX_FRAME_DELTA))
-                * speed_multiplier
-                * f64::from(Self::HOURS_PER_DAY)
-                / f64::from(Self::SECONDS_PER_DAY))
-        .min(Self::MAX_BACKLOG_HOURS);
+            + f64::from(delta_seconds.min(Self::MAX_FRAME_DELTA)) * hours_per_second)
+            .min(Self::MAX_BACKLOG_HOURS);
         // f32 frame durations can land just below an exact hour boundary.
         let ticks =
             ((self.accumulator + 1.0e-6).floor() as u32).min(Self::MAX_HOURLY_TICKS_PER_FRAME);
@@ -334,12 +335,11 @@ mod tests {
         let mut game = GameState::default();
         assert_eq!(consume(&mut game, 1.0), 0);
         game.paused = false;
-        assert_eq!(consume(&mut game, 0.25), 6);
-        assert_eq!(game.hour, 6);
-        assert_eq!(game.date, GameDate::START);
-        game.set_speed(3);
-        assert_eq!(consume(&mut game, 0.25), 24);
-        assert_eq!(game.hour, 6);
+        game.set_speed(5);
+        // Top speed asks for an unbounded rate; one unbounded "frame second"
+        // still schedules exactly one day through the backlog cap.
+        assert_eq!(consume(&mut game, 0.0625), 24);
+        assert_eq!(game.hour, 0);
         assert_eq!(
             game.date,
             GameDate {
@@ -348,13 +348,20 @@ mod tests {
                 day: 2
             }
         );
+        // Pausing stops time but must remember the selected speed.
+        game.toggle_pause();
+        assert_eq!(consume(&mut game, 0.0625), 0);
+        game.toggle_pause();
+        assert_eq!(consume(&mut game, 1.0 / 384.0), 1);
+        assert_eq!(game.hour, 1);
     }
 
     #[test]
     fn scheduling_does_not_advance_calendar_before_simulation_runs() {
         let mut game = GameState::default();
         game.paused = false;
-        assert_eq!(game.accumulate_hours(1.0), 24);
+        game.set_speed(5);
+        assert_eq!(game.accumulate_hours(0.0625), 24);
         assert_eq!(game.hour, 0);
         assert_eq!(game.date, GameDate::START);
         for _ in 0..23 {
@@ -403,8 +410,15 @@ mod tests {
 
     #[test]
     fn each_speed_asks_for_its_documented_hours_per_second() {
-        // 1/2/4/8/16 game days per real second at 24 h per day.
-        for (speed, expected) in [(1, 24.0), (2, 48.0), (3, 96.0), (4, 192.0), (5, 384.0)] {
+        // HOI4 GAME_SPEED_SECONDS = {2.0, 0.5, 0.2, 0.1, 0.0}: seconds per
+        // in-game hour, so 0.5 / 2 / 5 / 10 hours per second, unbound at 5.
+        for (speed, expected) in [
+            (1, 0.5),
+            (2, 2.0),
+            (3, 5.0),
+            (4, 10.0),
+            (5, GameState::UNBOUNDED_HOURS_PER_SECOND),
+        ] {
             let mut game = GameState::default();
             game.paused = false;
             game.set_speed(speed);
@@ -455,7 +469,7 @@ mod tests {
         game.return_hours(180);
         assert!(game.backlog_hours() >= 180.0);
         game.set_speed(1);
-        let one_frame = 24.0 / 60.0;
+        let one_frame = 0.5 / 60.0;
         assert!(game.backlog_hours() <= one_frame + 1e-9);
         assert_eq!(game.accumulate_hours(0.01), 0);
     }

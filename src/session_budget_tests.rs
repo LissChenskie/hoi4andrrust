@@ -44,7 +44,9 @@ const UNBOUNDED: Duration = Duration::from_secs(3600);
 fn a_zero_budget_still_runs_one_hour_and_queues_the_rest() {
     let (br, pr, cat, rr) = rules();
     let mut s = war_session();
-    let r = s.advance_frame_budgeted(1.0, Duration::ZERO, &br, &pr, &cat, &rr);
+    s.clock.set_speed(5);
+    // 384 h/s * 1/16 s = one day due this frame.
+    let r = s.advance_frame_budgeted(1.0 / 16.0, Duration::ZERO, &br, &pr, &cat, &rr);
     assert_eq!(r.hours, 1, "progress is guaranteed even with no budget");
     assert_eq!(s.clock.elapsed_hours, 1);
     assert!(
@@ -58,11 +60,13 @@ fn a_zero_budget_still_runs_one_hour_and_queues_the_rest() {
 fn budgeted_frames_replay_exactly_like_one_unbounded_frame() {
     let (br, pr, cat, rr) = rules();
     let (mut a, mut b) = (war_session(), war_session());
-    let ra = a.advance_frame_budgeted(1.0, UNBOUNDED, &br, &pr, &cat, &rr);
+    a.clock.set_speed(5);
+    b.clock.set_speed(5);
+    let ra = a.advance_frame_budgeted(1.0 / 16.0, UNBOUNDED, &br, &pr, &cat, &rr);
     assert_eq!(ra, SimulationAdvance { hours: 24, days: 1 });
     // One hour per frame, tiny frame deltas afterwards: the queue drains in order.
     let mut days = b
-        .advance_frame_budgeted(1.0, Duration::ZERO, &br, &pr, &cat, &rr)
+        .advance_frame_budgeted(1.0 / 16.0, Duration::ZERO, &br, &pr, &cat, &rr)
         .days;
     let mut frames = 1;
     while b.clock.elapsed_hours < 24 {
@@ -95,11 +99,13 @@ fn no_hour_is_lost_or_run_twice_under_any_budget_pattern() {
     // Reference: every due hour is taken at once.
     let mut reference = GameState::default();
     reference.paused = false;
+    reference.set_speed(5);
     let mut ref_hours = 0u64;
     for dt in dts {
         ref_hours += u64::from(reference.accumulate_hours(dt));
     }
     let mut s = war_session();
+    s.clock.set_speed(5);
     let mut done = 0u64;
     for (i, dt) in dts.into_iter().enumerate() {
         let budget = if i % 2 == 0 {
@@ -125,6 +131,7 @@ fn no_hour_is_lost_or_run_twice_under_any_budget_pattern() {
         s.advance_frame_budgeted(1e-9, UNBOUNDED, &br, &pr, &cat, &rr);
     }
     let mut straight = war_session();
+    straight.clock.set_speed(5);
     for _ in 0..s.clock.elapsed_hours {
         straight.advance_one_hour(&br, &pr, &cat, &rr);
     }
@@ -135,12 +142,14 @@ fn no_hour_is_lost_or_run_twice_under_any_budget_pattern() {
 fn midnight_is_crossed_once_at_the_24th_hour_even_one_hour_per_frame() {
     let (br, pr, cat, rr) = rules();
     let mut s = war_session();
+    s.clock.set_speed(5);
+    // One frame schedules exactly one hour at the selected rate.
+    let dt = (1.0 / s.clock.hours_per_second()) as f32;
     let start = s.clock.date;
     let mut days = 0;
     for h in 1..=48u32 {
-        // Each frame delivers one hour (24 h per second at speed 1).
         days += s
-            .advance_frame_budgeted(1.0 / 24.0 + 1e-4, Duration::ZERO, &br, &pr, &cat, &rr)
+            .advance_frame_budgeted(dt, Duration::ZERO, &br, &pr, &cat, &rr)
             .days;
         assert_eq!(days, h / 24, "after hour {h}");
         assert_eq!(u32::from(s.clock.hour), h % 24);

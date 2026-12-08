@@ -820,8 +820,12 @@ mod tests {
             ProductionRules::default(),
             ResearchRules::default(),
         );
+        // Top speed requests 384 h/s, so 1/16 s is exactly one day and four
+        // 1/64 s frames carry the same day.
+        a.clock.set_speed(5);
+        b.clock.set_speed(5);
         a.advance_frame_budgeted(
-            1.0,
+            1.0 / 16.0,
             std::time::Duration::from_secs(3600),
             &br,
             &pr,
@@ -830,7 +834,7 @@ mod tests {
         );
         for _ in 0..4 {
             b.advance_frame_budgeted(
-                0.25,
+                1.0 / 64.0,
                 std::time::Duration::from_secs(3600),
                 &br,
                 &pr,
