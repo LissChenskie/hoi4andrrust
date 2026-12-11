@@ -2,6 +2,7 @@
 //! Unsupported source commands and unknown runtime facts remain explicit errors.
 use crate::{
     campaign::Context,
+    combat_rules::CombatRandom,
     pdx::{self, Entry},
     research::{ResearchCatalogue, ResearchRules},
     session::GameSession,
@@ -58,15 +59,15 @@ fn cost(raw: &[Entry], s: &GameSession) -> Result<f64, String> {
     let n = pdx::atom(raw, "cost")
         .and_then(|v| v.parse::<f64>().ok())
         .ok_or("Focus requires literal cost")?;
-    let required = (n * finite(
-        s.military
-            .catalogue
-            .literal_defines
-            .get("NDefines.NFocus.FOCUS_POINT_DAYS"),
-        "NFocus.FOCUS_POINT_DAYS",
-    )?)
-    .floor();
-    if !required.is_finite() || required < 1. {
+    let required = n
+        * finite(
+            s.military
+                .catalogue
+                .literal_defines
+                .get("NDefines.NFocus.FOCUS_POINT_DAYS"),
+            "NFocus.FOCUS_POINT_DAYS",
+        )?;
+    if !required.is_finite() || required <= 0. {
         return Err("Invalid/zero-day focus cost".into());
     }
     Ok(required)
@@ -145,6 +146,7 @@ impl GameSession {
         &self,
         tag: &str,
         cat: &'a ResearchCatalogue,
+        rules: &ResearchRules,
     ) -> Result<&'a crate::research_script::FocusTreeRecord, String> {
         if let Some(id) = self.campaign.focuses.selected.get(tag) {
             return cat
@@ -157,7 +159,7 @@ impl GameSession {
             .country(tag)
             .ok_or("Missing country history")?;
         select_tree(cat, |b| {
-            self.campaign_conditions(&Context::country(tag), b, cat, &ResearchRules::default())
+            self.campaign_conditions(&Context::country(tag), b, cat, rules)
         })
     }
     /// Cache allow_branch only on loading/explicit layout invalidation, like the
@@ -168,7 +170,7 @@ impl GameSession {
         cat: &ResearchCatalogue,
         rules: &ResearchRules,
     ) -> Result<(), String> {
-        let tree = self.focus_tree(tag, cat)?;
+        let tree = self.focus_tree(tag, cat, rules)?;
         if self.campaign.focuses.layout_trees.get(tag) == Some(&tree.id)
             && self.campaign.focuses.layouts.contains_key(tag)
             && self.campaign.focuses.positions.contains_key(tag)
@@ -248,8 +250,9 @@ impl GameSession {
         tag: &str,
         id: &str,
         cat: &'a ResearchCatalogue,
+        rules: &ResearchRules,
     ) -> Result<&'a crate::research_script::ScriptSource, String> {
-        let tree = self.focus_tree(tag, cat)?;
+        let tree = self.focus_tree(tag, cat, rules)?;
         if !tree.problems.is_empty() {
             return Err(tree.problems.join("; "));
         }
@@ -385,7 +388,7 @@ impl GameSession {
                 "Another focus already active".into()
             });
         }
-        let src = self.source(tag, id, cat)?;
+        let src = self.source(tag, id, cat, rules)?;
         self.dependencies(tag, src)?;
         if self
             .campaign
@@ -445,14 +448,17 @@ impl GameSession {
             self.campaign.focuses = before;
             return Err(e);
         }
-        let src = self.source(tag, id, cat)?;
+        let src = self.source(tag, id, cat, rules)?;
         if self.bypass_condition(tag, src, cat, rules)? {
             return self.bypass_focus(tag, id, cat, rules);
         }
         let required = cost(&src.raw, self)?;
-        let tree = self.focus_tree(tag, cat)?.id.clone();
-        let forbidden =
-            !flag(&src.raw, "cancelable", true)? || pdx::block(&src.raw, "select_effect").is_some();
+        let tree = self.focus_tree(tag, cat, rules)?.id.clone();
+        // HOI4: a focus with `select_effect` cannot be cancelled manually. Effects
+        // it applied have no cancel counterpart, so the only safe model is the
+        // source rule (also documented by the focus modding reference).
+        let forbidden = !flag(&src.raw, "cancelable", true)?
+            || pdx::block(&src.raw, "select_effect").is_some();
         let effects = pdx::block(&src.raw, "select_effect").unwrap_or(&[]);
         if let Err(e) =
             self.campaign_effects(&Context::country(tag), effects, &src.source, cat, rules)
@@ -488,7 +494,7 @@ impl GameSession {
             .get(tag)
             .ok_or("No focus active")?
             .clone();
-        let src = self.source(tag, &f.id, cat)?;
+        let src = self.source(tag, &f.id, cat, rules)?;
         if f.manual_cancel_forbidden
             || !flag(&src.raw, "cancelable", true)?
             || pdx::block(&src.raw, "select_effect").is_some()
@@ -512,7 +518,7 @@ impl GameSession {
         cat: &ResearchCatalogue,
         rules: &ResearchRules,
     ) -> Result<(), String> {
-        let src = self.source(tag, id, cat)?;
+        let src = self.source(tag, id, cat, rules)?;
         self.dependencies(tag, src)?;
         if !self.bypass_condition(tag, src, cat, rules)? {
             return Err("Bypass conditions false".into());
@@ -546,6 +552,141 @@ impl GameSession {
         }
         self.campaign.focuses.failures.remove(tag);
     }
+    /// AI score of a focus from its `ai_will_do` block. HOI4 defaults to
+    /// `base = 1`; `add`/`factor` entries apply unconditionally and the same
+    /// entries inside a `modifier` apply only when its triggers are true.
+    /// Unknown trigger keys make that modifier not apply (the engine treats a
+    /// broken trigger as false) instead of aborting the whole AI decision.
+    fn focus_ai_score(
+        &self,
+        tag: &str,
+        src: &crate::research_script::ScriptSource,
+        cat: &ResearchCatalogue,
+        rules: &ResearchRules,
+    ) -> Result<f64, String> {
+        fn number(e: &Entry) -> Result<f64, String> {
+            let n = e
+                .atom()
+                .ok_or_else(|| format!("{} requires an atom", e.key))?
+                .parse::<f64>()
+                .map_err(|_| format!("{} requires a literal number", e.key))?;
+            if !n.is_finite() {
+                return Err(format!("{} requires a finite number", e.key));
+            }
+            Ok(n)
+        }
+        let Some(b) = pdx::block(&src.raw, "ai_will_do") else {
+            return Ok(1.0);
+        };
+        let mut score = match b.iter().find(|e| e.key == "base") {
+            Some(e) => number(e)?,
+            None => 1.0,
+        };
+        for e in b {
+            match e.key.as_str() {
+                "base" => {}
+                "add" => score += number(e)?,
+                "factor" => score *= number(e)?,
+                "modifier" => {
+                    let raw = e.block().ok_or("ai_will_do modifier requires block")?;
+                    let conditions: Vec<_> = raw
+                        .iter()
+                        .filter(|e| !["add", "factor"].contains(&e.key.as_str()))
+                        .cloned()
+                        .collect();
+                    let applies = self
+                        .campaign_conditions(&Context::country(tag), &conditions, cat, rules)
+                        .unwrap_or(false);
+                    if applies {
+                        for m in raw
+                            .iter()
+                            .filter(|e| ["add", "factor"].contains(&e.key.as_str()))
+                        {
+                            if m.key == "add" {
+                                score += number(m)?;
+                            } else {
+                                score *= number(m)?;
+                            }
+                        }
+                    }
+                }
+                k => return Err(format!("Unsupported ai_will_do field {k}")),
+            }
+        }
+        Ok(score)
+    }
+
+    /// `historical_ai` is an AND trigger that only constrains the AI while the
+    /// historical-focus game rule is on. Unknown keys keep the focus out of the
+    /// historical path rather than letting it leak in.
+    fn historical_ai_allows(
+        &self,
+        tag: &str,
+        src: &crate::research_script::ScriptSource,
+        cat: &ResearchCatalogue,
+        rules: &ResearchRules,
+    ) -> bool {
+        if !self.campaign.historical_focus_on {
+            return true;
+        }
+        match pdx::block(&src.raw, "historical_ai") {
+            None => true,
+            Some(b) => self
+                .campaign_conditions(&Context::country(tag), b, cat, rules)
+                .unwrap_or(false),
+        }
+    }
+
+    /// Pick a national focus for an idle AI country. Candidates must pass the
+    /// same prerequisite/visibility/availability gates as a manual pick, are
+    /// filtered by `historical_ai` under the historical rule, and are drawn
+    /// with the HOI4 weighted-random rule: add `random(0, score)` and take the
+    /// maximum. One seeded draw per candidate keeps the result deterministic.
+    fn ai_choose_focus(
+        &mut self,
+        tag: &str,
+        cat: &ResearchCatalogue,
+        rules: &ResearchRules,
+    ) -> Result<(), String> {
+        if self.campaign.inactive.contains(tag)
+            || self.player_country.as_deref() == Some(tag)
+            || self.campaign.focuses.active.contains_key(tag)
+        {
+            return Ok(());
+        }
+        self.refresh_focus_layout(tag, cat, rules)?;
+        let ids: Vec<String> = self.focus_tree(tag, cat, rules)?.focuses.iter().cloned().collect();
+        let mut best: Option<(f64, String)> = None;
+        for id in ids {
+            let Ok(src) = self.source(tag, &id, cat, rules) else {
+                continue;
+            };
+            // Use exactly the same gates as a manual pick so the AI never
+            // starts a focus that begin_focus would reject (hidden branch,
+            // unsupported reward preflight, unknown cost, ...).
+            if self.focus_blocked_reason(tag, &id, cat, rules).is_err() {
+                continue;
+            }
+            if !self.historical_ai_allows(tag, src, cat, rules) {
+                continue;
+            }
+            let Ok(score) = self.focus_ai_score(tag, src, cat, rules) else {
+                continue;
+            };
+            if !(score.is_finite() && score > 0.) {
+                continue;
+            }
+            let weighted = score + self.campaign.rng.unit() * score;
+            if best.as_ref().is_none_or(|(s, _)| weighted > *s) {
+                best = Some((weighted, id));
+            }
+        }
+        let Some((_, id)) = best else {
+            return Ok(());
+        };
+        self.begin_focus(tag, &id, cat, rules)
+    }
+
     fn tick_active_focus(
         &mut self,
         tag: &str,
@@ -555,8 +696,8 @@ impl GameSession {
         let Some(a) = self.campaign.focuses.active.get(tag).cloned() else {
             return Ok(());
         };
-        let src = self.source(tag, &a.id, cat)?;
-        if self.focus_tree(tag, cat)?.id != a.tree {
+        let src = self.source(tag, &a.id, cat, rules)?;
+        if self.focus_tree(tag, cat, rules)?.id != a.tree {
             return Err("Active focus belongs to a different tree".into());
         }
         if self.bypass_condition(tag, src, cat, rules)? {
@@ -635,16 +776,16 @@ impl GameSession {
                 let limit = cat.scripts.sources.len().min(10000) + 1;
                 for pass in 0..limit {
                     self.refresh_focus_layout(&tag, cat, rules)?;
-                    let tree = self.focus_tree(&tag, cat)?.id.clone();
+                    let tree = self.focus_tree(&tag, cat, rules)?.id.clone();
                     let ids: Vec<_> = self
-                        .focus_tree(&tag, cat)?
+                        .focus_tree(&tag, cat, rules)?
                         .focuses
                         .iter()
                         .cloned()
                         .collect();
                     let mut changed = false;
                     for id in &ids {
-                        let src = match self.source(&tag, id, cat) {
+                        let src = match self.source(&tag, id, cat, rules) {
                             Ok(src) => src,
                             Err(e) => {
                                 self.campaign
@@ -696,11 +837,25 @@ impl GameSession {
                 }
                 self.tick_active_focus(&tag, cat, rules)
             })();
-            if let Err(reason) = result {
-                if let Some(f) = self.campaign.focuses.active.get_mut(&tag) {
-                    f.blocked = Some(reason.clone());
+            match result {
+                Ok(()) => {
+                    if self.player_country.as_deref() != Some(tag.as_str())
+                        && !self.campaign.focuses.active.contains_key(&tag)
+                    {
+                        if let Err(reason) = self.ai_choose_focus(&tag, cat, rules) {
+                            self.campaign
+                                .focuses
+                                .failures
+                                .insert(format!("ai:{tag}"), reason);
+                        }
+                    }
                 }
-                self.campaign.focuses.failures.insert(tag, reason);
+                Err(reason) => {
+                    if let Some(f) = self.campaign.focuses.active.get_mut(&tag) {
+                        f.blocked = Some(reason.clone());
+                    }
+                    self.campaign.focuses.failures.insert(tag, reason);
+                }
             }
         }
     }
@@ -740,6 +895,9 @@ pub(crate) mod tests {
         c.context.tag = "A".into();
         c.context.original_tag = "A".into();
         s.research.countries.insert("A".into(), c);
+        // Authored focus tests drive country A by hand; the AI only runs for
+        // non-player countries, so opt A out unless a test clears this.
+        s.player_country = Some("A".into());
         let mut cat = ResearchCatalogue::default();
         cat.scripts.defines.extend([
             (
@@ -912,7 +1070,7 @@ pub(crate) mod tests {
         };
         other.default = false;
         cat.scripts.focus_trees.insert("unknown".into(), other);
-        assert!(s.focus_tree("A", &cat).unwrap_err().contains("Unknown"));
+        assert!(s.focus_tree("A", &cat, &rules).unwrap_err().contains("Unknown"));
     }
     #[test]
     fn select_effect_executes_once_and_forbids_manual_cancel() {
@@ -928,6 +1086,19 @@ pub(crate) mod tests {
         day(&mut s, &cat, &rules);
         day(&mut s, &cat, &rules);
         assert_eq!(s.campaign.countries["A"].power, Some(108.));
+    }
+    #[test]
+    fn cancel_effect_runs_for_cancelable_focus_without_select_effect() {
+        let (mut s, mut cat, rules) = prepared();
+        source(
+            &mut cat,
+            "first",
+            "cost=1 cancel_effect={add_political_power=-3}",
+        );
+        s.begin_focus("A", "first", &cat, &rules).unwrap();
+        s.cancel_focus("A", &cat, &rules).unwrap();
+        assert_eq!(s.campaign.countries["A"].power, Some(97.));
+        assert!(!s.campaign.focuses.active.contains_key("A"));
     }
     #[test]
     fn bypass_marks_history_runs_only_bypass_reward_and_unlocks_prerequisites() {
@@ -1013,7 +1184,7 @@ pub(crate) mod tests {
         }
     }
     #[test]
-    fn payment_is_independent_of_speed_and_fractional_duration_rounds_down() {
+    fn fractional_focus_cost_is_not_floored_and_progress_is_speed_independent() {
         let (mut s, mut cat, rules) = prepared();
         let mut db = (*s.military.catalogue).clone();
         db.literal_defines
@@ -1021,10 +1192,23 @@ pub(crate) mod tests {
         s.military = Warfare::new(db);
         source(&mut cat, "first", "cost=1.5");
         s.begin_focus("A", "first", &cat, &rules).unwrap();
-        assert_eq!(s.campaign.focuses.active["A"].required, 10.);
+        // HOI4 keeps the fractional requirement: 1.5 focus points * 7 days.
+        assert_eq!(s.campaign.focuses.active["A"].required, 10.5);
         day(&mut s, &cat, &rules);
         assert_eq!(s.campaign.focuses.active["A"].progress, 2.);
         assert_eq!(s.campaign.countries["A"].power, Some(99.));
+        // 10 progress is still short of 10.5; the next day crosses it.
+        for _ in 0..4 {
+            day(&mut s, &cat, &rules);
+        }
+        assert!(s.campaign.focuses.active.contains_key("A"));
+        assert_eq!(s.campaign.focuses.active["A"].progress, 10.);
+        day(&mut s, &cat, &rules);
+        assert!(!s.campaign.focuses.active.contains_key("A"));
+        assert!(s.research.countries["A"]
+            .context
+            .completed_focuses
+            .contains("first"));
     }
     #[test]
     fn bypass_reward_and_failed_selection_are_transactional() {
@@ -1144,7 +1328,7 @@ pub(crate) mod tests {
             &rules,
         )
         .unwrap();
-        assert_eq!(s.focus_tree("A", &cat).unwrap().id, "new");
+        assert_eq!(s.focus_tree("A", &cat, &rules).unwrap().id, "new");
         assert!(
             s.research.countries["A"]
                 .context
@@ -1343,6 +1527,101 @@ pub(crate) mod tests {
                 .context
                 .completed_focuses
                 .contains("foreign")
+        );
+    }
+    fn add_focus(cat: &mut ResearchCatalogue, id: &str, txt: &str) {
+        cat.scripts
+            .focus_trees
+            .get_mut("test")
+            .unwrap()
+            .focuses
+            .insert(id.into());
+        source(cat, id, txt);
+    }
+    #[test]
+    fn ai_picks_available_focus_only_for_non_player_country() {
+        let (mut s, cat, rules) = prepared();
+        // Player country is never driven by the AI.
+        s.tick_focuses(&cat, &rules);
+        assert!(!s.campaign.focuses.active.contains_key("A"));
+
+        s.player_country = None;
+        s.tick_focuses(&cat, &rules);
+        assert_eq!(
+            s.campaign.focuses.active.get("A").map(|f| f.id.as_str()),
+            Some("first")
+        );
+
+        // A future tick does not replace a focus that is already running.
+        let before = s.campaign.focuses.active["A"].id.clone();
+        s.tick_focuses(&cat, &rules);
+        assert_eq!(s.campaign.focuses.active["A"].id, before);
+    }
+    #[test]
+    fn ai_will_do_applies_base_add_factor_and_conditional_modifiers() {
+        let (mut s, mut cat, rules) = prepared();
+        add_focus(
+            &mut cat,
+            "weighted",
+            "cost=1 ai_will_do={base=2 add=1 modifier={factor=10 always=no} modifier={factor=3 always=yes}}",
+        );
+        let src = s.source("A", "weighted", &cat, &rules).unwrap();
+        // (2 + 1) * 3, the false modifier is ignored.
+        assert_eq!(s.focus_ai_score("A", src, &cat, &rules).unwrap(), 9.);
+
+        add_focus(
+            &mut cat,
+            "zero",
+            "cost=1 ai_will_do={base=100 modifier={factor=0 always=yes}}",
+        );
+        let src = s.source("A", "zero", &cat, &rules).unwrap();
+        assert_eq!(s.focus_ai_score("A", src, &cat, &rules).unwrap(), 0.);
+    }
+    #[test]
+    fn ai_prefers_highest_weighted_available_focus() {
+        let (mut s, mut cat, rules) = prepared();
+        add_focus(&mut cat, "first", "cost=1 ai_will_do={base=100}");
+        add_focus(&mut cat, "alt", "cost=1 ai_will_do={base=0}");
+        s.player_country = None;
+        s.tick_focuses(&cat, &rules);
+        assert_eq!(
+            s.campaign.focuses.active.get("A").map(|f| f.id.as_str()),
+            Some("first")
+        );
+    }
+    #[test]
+    fn historical_ai_gate_only_applies_while_historical_focus_is_on() {
+        let (mut s, mut cat, rules) = prepared();
+        add_focus(
+            &mut cat,
+            "hist",
+            "cost=1 ai_will_do={base=100} historical_ai={always=no}",
+        );
+        s.campaign.historical_focus_on = true;
+        let src = s.source("A", "hist", &cat, &rules).unwrap();
+        assert!(!s.historical_ai_allows("A", src, &cat, &rules));
+        s.campaign.historical_focus_on = false;
+        let src = s.source("A", "hist", &cat, &rules).unwrap();
+        assert!(s.historical_ai_allows("A", src, &cat, &rules));
+    }
+    #[test]
+    fn ai_skips_hidden_branches_and_unmet_prerequisites() {
+        let (mut s, mut cat, rules) = prepared();
+        add_focus(
+            &mut cat,
+            "hidden",
+            "cost=1 ai_will_do={base=1000} allow_branch={always=no}",
+        );
+        add_focus(
+            &mut cat,
+            "later",
+            "cost=1 prerequisite={focus=second} ai_will_do={base=1000}",
+        );
+        s.player_country = None;
+        s.tick_focuses(&cat, &rules);
+        assert_eq!(
+            s.campaign.focuses.active.get("A").map(|f| f.id.as_str()),
+            Some("first")
         );
     }
 }

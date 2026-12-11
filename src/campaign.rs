@@ -133,6 +133,19 @@ pub struct CampaignState {
     pub next_id: u64,
     pub last_hour: Option<u64>,
     pub rng: SeededRandom,
+    /// HOI4 game rule backing `is_historical_focus_on`. Historical AI only
+    /// considers focuses whose `historical_ai` trigger is true.
+    #[serde(default = "default_true")]
+    pub historical_focus_on: bool,
+    /// `country -> target -> wargoal types` created by `create_wargoal`.
+    #[serde(default)]
+    pub wargoals: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    /// `country -> "type:id" -> value` from `add_ai_strategy`.
+    #[serde(default)]
+    pub ai_strategies: BTreeMap<String, BTreeMap<String, f64>>,
+}
+fn default_true() -> bool {
+    true
 }
 impl Default for CampaignState {
     fn default() -> Self {
@@ -154,6 +167,9 @@ impl Default for CampaignState {
             next_id: 1,
             last_hour: None,
             rng: SeededRandom::new(19360101),
+            historical_focus_on: true,
+            wargoals: BTreeMap::new(),
+            ai_strategies: BTreeMap::new(),
         }
     }
 }

@@ -126,7 +126,7 @@ pub fn prepare(
     }
     view.stamp = stamp;
     let result = (|| -> Result<(), String> {
-        let tree = session.focus_tree(tag, cat)?;
+        let tree = session.focus_tree(tag, cat, rules)?;
         if !tree.problems.is_empty() {
             return Err(tree.problems.join("; "));
         }
