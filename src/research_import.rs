@@ -89,6 +89,8 @@ const DIRECTORIES: &[(&str, &str)] = &[
     ("common/continuous_focus", "txt"),
     ("common/decisions", "txt"),
     ("common/on_actions", "txt"),
+    ("common/opinion_modifiers", "txt"),
+    ("common/wargoals", "txt"),
     ("events", "txt"),
     ("history/countries", "txt"),
     ("common/bookmarks", "txt"),
@@ -808,6 +810,25 @@ impl ResearchDataset {
                         entries.push(source);
                     }
                 }
+            }
+            if rel.starts_with("common/opinion_modifiers/") {
+                for e in block(b, "opinion_modifiers").unwrap_or(b) {
+                    if let Some(raw) = e.block() {
+                        if let Some(value) = pdx::number(raw, "value") {
+                            if value.is_finite() {
+                                scripts.opinion_values.insert(e.key.clone(), value);
+                            }
+                        }
+                    }
+                }
+            }
+            if rel.starts_with("common/wargoals/") {
+                scripts.wargoal_types.extend(
+                    block(b, "wargoal_types")
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|e| e.key.clone()),
+                );
             }
             if rel.starts_with("history/countries/") {
                 if let Some(name) = Path::new(rel).file_name().and_then(|s| s.to_str()) {

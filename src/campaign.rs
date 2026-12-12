@@ -143,6 +143,20 @@ pub struct CampaignState {
     /// `country -> "type:id" -> value` from `add_ai_strategy`.
     #[serde(default)]
     pub ai_strategies: BTreeMap<String, BTreeMap<String, f64>>,
+    /// `country -> cosmetic tag` from `set_cosmetic_tag`.
+    #[serde(default)]
+    pub cosmetic_tags: BTreeMap<String, String>,
+    /// `country -> rule -> value` from `set_rule`, backing `has_rule`.
+    #[serde(default)]
+    pub country_rules: BTreeMap<String, BTreeMap<String, String>>,
+    /// `country -> target -> applied opinion modifier IDs`.
+    #[serde(default)]
+    pub opinions: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    /// Navy and air experience pools (`navy_experience` / `air_experience`).
+    #[serde(default)]
+    pub navy_xp: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub air_xp: BTreeMap<String, f64>,
 }
 fn default_true() -> bool {
     true
@@ -170,6 +184,11 @@ impl Default for CampaignState {
             historical_focus_on: true,
             wargoals: BTreeMap::new(),
             ai_strategies: BTreeMap::new(),
+            cosmetic_tags: BTreeMap::new(),
+            country_rules: BTreeMap::new(),
+            opinions: BTreeMap::new(),
+            navy_xp: BTreeMap::new(),
+            air_xp: BTreeMap::new(),
         }
     }
 }
@@ -358,6 +377,15 @@ fn integral(old: u64, n: f64) -> Result<u64, String> {
     }
     .ok_or_else(|| "Resource overflow/underflow".into())
 }
+/// A faction change staged by campaign effects and applied against `PeaceSystem`
+/// once the journal is committed.
+enum FactionOp {
+    Create { name: String, leader: String },
+    Join { member: String, target: String },
+    Leave { member: String },
+    SetLeader { actor: String, leader: String },
+    Rename { actor: String, name: String },
+}
 struct Journal<'a> {
     s: &'a GameSession,
     cat: &'a ResearchCatalogue,
@@ -371,6 +399,10 @@ struct Journal<'a> {
     economy: BTreeMap<u32, crate::state::StateEconomy>,
     /// Staged (cores, claims) per touched state, committed with `economy`.
     relations: BTreeMap<u32, (BTreeSet<String>, BTreeSet<String>)>,
+    /// Staged strategic-resource deposits per state, committed to `world`.
+    resources: BTreeMap<u32, BTreeMap<String, u32>>,
+    /// Staged faction operations from focus/decision effects, applied in order.
+    factions: Vec<FactionOp>,
     retired: BTreeSet<String>,
     globals: BTreeSet<String>,
     budget: usize,
@@ -467,6 +499,8 @@ impl<'a> Journal<'a> {
             xp: BTreeMap::new(),
             economy: BTreeMap::new(),
             relations: BTreeMap::new(),
+            resources: BTreeMap::new(),
+            factions: Vec::new(),
             retired: BTreeSet::new(),
             globals: s.research.global_flags.clone(),
             budget: STEPS,
@@ -559,6 +593,91 @@ impl<'a> Journal<'a> {
             .or_else(|| self.s.research.country(t))
             .map_or(0., |r| r.modifier(key))
     }
+    /// Capital state of a country, resolved from its capital province.
+    fn capital_state(&self, t: &str) -> Option<u32> {
+        let province = self.s.military.logistics.countries.get(t)?.capital?;
+        self.s.world.state_for_province(province).map(|s| s.id)
+    }
+    /// A state is coastal when any of its provinces is a coastal land province.
+    fn state_is_coastal(&self, id: u32) -> bool {
+        self.s.world.states.get(&id).is_some_and(|s| {
+            s.province_ids.iter().any(|p| {
+                self.s
+                    .world
+                    .geography
+                    .provinces
+                    .get(p)
+                    .is_some_and(|g| g.definition.coastal)
+            })
+        })
+    }
+    /// HOI4 major-power check driven by the `MAJOR_*` defines: the top
+    /// `MIN_MAJOR_COUNTRIES` factory holders plus anyone above the top-N
+    /// average scaled by `ADDITIONAL_MAJOR_COUNTRIES_IC_RATIO`, once they clear
+    /// `MAJOR_MIN_FACTORIES`.
+    fn is_major(&self, t: &str) -> bool {
+        let factories = |tag: &str| {
+            self.s.world.country_economy(tag).map_or(0., |e| {
+                f64::from(e.civilian_factories + e.military_factories + e.dockyards)
+            })
+        };
+        let defs = &self.s.military.catalogue.literal_defines;
+        let min = defs
+            .get("NDefines.NCountry.MAJOR_MIN_FACTORIES")
+            .copied()
+            .unwrap_or(35.);
+        let min_count = defs
+            .get("NDefines.NCountry.MIN_MAJOR_COUNTRIES")
+            .copied()
+            .unwrap_or(7.)
+            .max(1.);
+        let ratio = defs
+            .get("NDefines.NCountry.ADDITIONAL_MAJOR_COUNTRIES_IC_RATIO")
+            .copied()
+            .unwrap_or(0.7);
+        let own = factories(t);
+        if own < min {
+            return false;
+        }
+        let mut counts: Vec<f64> = self
+            .s
+            .world
+            .countries
+            .keys()
+            .filter(|tag| !self.state.inactive.contains(*tag))
+            .map(|tag| factories(tag))
+            .collect();
+        counts.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        let n = (min_count as usize).min(counts.len());
+        if n == 0 {
+            return false;
+        }
+        let top_avg = counts[..n].iter().sum::<f64>() / n as f64;
+        own >= counts[n - 1] || own >= top_avg * ratio
+    }
+    /// Two countries are neighbours when their controlled territory shares a
+    /// physical land border.
+    fn countries_neighbor(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return false;
+        }
+        let world = &self.s.world;
+        for s in world.states.values() {
+            if world.state_controller(s.id) != Some(a) {
+                continue;
+            }
+            for &p in &s.province_ids {
+                if world
+                    .geography
+                    .land_neighbors(p)
+                    .any(|e| world.controller_of_province(e.to) == Some(b))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
     /// Read-only view of a country in the same environment `research` gives
     fn research(&mut self, t: &str) -> ResearchGuard<'_, 'a> {
         ResearchGuard {
@@ -635,6 +754,12 @@ impl<'a> Journal<'a> {
             "ROOT" => Some(c.root.clone()),
             "FROM" => c.from.clone(),
             "PREV" => c.previous.last().cloned(),
+            "capital_scope" | "CAPITAL" if matches!(c.scope, Scope::Country(_)) => {
+                let Scope::Country(t) = &c.scope else {
+                    unreachable!()
+                };
+                self.capital_state(t).map(Scope::State)
+            }
             "owner" | "controller" => {
                 if let Scope::State(id) = c.scope {
                     if k == "owner" {
@@ -916,6 +1041,201 @@ impl<'a> Journal<'a> {
                         _ => return Err("Invalid has_capitulated".into()),
                     }
                 }
+                "exists" | "country_exists" => {
+                    let t = self.country_arg(atom(e)?, c)?;
+                    self.s.world.countries.contains_key(&t) && !self.state.inactive.contains(&t)
+                }
+                "has_war_with" => {
+                    let a = self.tag(c)?;
+                    let b = self.country_arg(atom(e)?, c)?;
+                    self.s.military.at_war(&a, &b)
+                }
+                "is_faction_leader" => {
+                    let t = self.tag(c)?;
+                    let yes = self
+                        .s
+                        .peace
+                        .faction_of(&t)
+                        .is_some_and(|f| f.leader == t);
+                    match atom(e)? {
+                        "yes" => yes,
+                        "no" => !yes,
+                        _ => return Err("Invalid is_faction_leader".into()),
+                    }
+                }
+                "is_in_faction_with" => {
+                    let t = self.tag(c)?;
+                    let other = self.country_arg(atom(e)?, c)?;
+                    let mine = self.s.peace.faction_of(&t).map(|f| f.name.clone());
+                    mine.is_some() && mine == self.s.peace.faction_of(&other).map(|f| f.name.clone())
+                }
+                "is_subject_of" => {
+                    let t = self.tag(c)?;
+                    let other = match e.atom() {
+                        Some(v) => self.country_arg(v, c)?,
+                        None => {
+                            fields(e, &["target", "type"])?;
+                            self.country_arg(field(body(e)?, "target")?, c)?
+                        }
+                    };
+                    self.s.peace.subjects.get(&t) == Some(&other)
+                }
+                "num_subjects" => {
+                    let t = self.tag(c)?;
+                    let n = self
+                        .s
+                        .peace
+                        .subjects
+                        .values()
+                        .filter(|overlord| *overlord == &t)
+                        .count() as f64;
+                    let target = self.num(atom(e)?, c)?;
+                    match e.operator.as_str() {
+                        ">" => n > target,
+                        ">=" => n >= target,
+                        "<" => n < target,
+                        "<=" => n <= target,
+                        "=" | "==" => n == target,
+                        "!=" => n != target,
+                        _ => return Err("Invalid num_subjects comparison".into()),
+                    }
+                }
+                "is_major" => {
+                    let t = self.tag(c)?;
+                    let yes = self.is_major(&t);
+                    match atom(e)? {
+                        "yes" => yes,
+                        "no" => !yes,
+                        _ => return Err("Invalid is_major".into()),
+                    }
+                }
+                "is_historical_focus_on" => {
+                    let yes = self.state.historical_focus_on;
+                    match atom(e)? {
+                        "yes" => yes,
+                        "no" => !yes,
+                        _ => return Err("Invalid is_historical_focus_on".into()),
+                    }
+                }
+                "is_ai" => {
+                    let t = self.tag(c)?;
+                    let yes = self.s.player_country.as_deref() != Some(t.as_str());
+                    match atom(e)? {
+                        "yes" => yes,
+                        "no" => !yes,
+                        _ => return Err("Invalid is_ai".into()),
+                    }
+                }
+                "has_variable" => {
+                    let t = self.tag(c)?;
+                    let name = atom(e)?;
+                    let ctx = &self.research(&t).context;
+                    ctx.variables.contains_key(name) || ctx.token_variables.contains_key(name)
+                }
+                "has_rule" => {
+                    let t = self.tag(c)?;
+                    let (rule, value) = match e.atom() {
+                        Some(rule) => (rule.to_owned(), "yes".to_owned()),
+                        None => {
+                            let raw = body(e)?;
+                            (field(raw, "rule")?.to_owned(), field(raw, "value")?.to_owned())
+                        }
+                    };
+                    self.state
+                        .country_rules
+                        .get(&t)
+                        .and_then(|r| r.get(&rule))
+                        .is_some_and(|v| v == &value)
+                }
+                "has_cosmetic_tag" => {
+                    let t = self.tag(c)?;
+                    self.state.cosmetic_tags.get(&t).map(String::as_str) == Some(atom(e)?)
+                }
+                // `has_character` / `has_country_leader*` need the country-leader
+                // and character roster. The importer currently keeps character
+                // definitions as commander data only, with no political role or
+                // country ownership, so these stay explicit unsupported
+                // predicates instead of returning a misleading `false`.
+                "has_opinion" => {
+                    let t = self.tag(c)?;
+                    let raw = body(e)?;
+                    let other = self.country_arg(field(raw, "target")?, c)?;
+                    let current: f64 = self
+                        .state
+                        .opinions
+                        .get(&t)
+                        .and_then(|m| m.get(&other))
+                        .map(|ids| {
+                            ids.iter()
+                                .filter_map(|id| self.cat.scripts.opinion_values.get(id))
+                                .sum()
+                        })
+                        .unwrap_or(0.);
+                    let test = raw
+                        .iter()
+                        .find(|e| e.key == "value")
+                        .ok_or("Opinion comparator missing")?;
+                    let target = self.num(atom(test)?, c)?;
+                    match test.operator.as_str() {
+                        ">" => current > target,
+                        ">=" => current >= target,
+                        "<" => current < target,
+                        "<=" => current <= target,
+                        "=" | "==" => current == target,
+                        "!=" => current != target,
+                        _ => return Err("Invalid opinion comparison".into()),
+                    }
+                }
+                "has_wargoal_against" => {
+                    let t = self.tag(c)?;
+                    let other = self.country_arg(atom(e)?, c)?;
+                    self.state
+                        .wargoals
+                        .get(&t)
+                        .and_then(|m| m.get(&other))
+                        .is_some_and(|types| !types.is_empty())
+                }
+                "is_neighbor_of" => {
+                    let t = self.tag(c)?;
+                    let other = self.country_arg(atom(e)?, c)?;
+                    self.countries_neighbor(&t, &other)
+                }
+                "is_coastal" => {
+                    let Scope::State(id) = c.scope else {
+                        return Err("State required".into());
+                    };
+                    let yes = self.state_is_coastal(id);
+                    match atom(e)? {
+                        "yes" => yes,
+                        "no" => !yes,
+                        _ => return Err("Invalid is_coastal".into()),
+                    }
+                }
+                "state" => {
+                    let Scope::State(current) = c.scope else {
+                        return Err("State required".into());
+                    };
+                    let raw = atom(e)?;
+                    let target = if raw == "CAPITAL" {
+                        let t = match c.root.clone() {
+                            Scope::Country(t) => t,
+                            _ => self.tag(c)?,
+                        };
+                        self.capital_state(&t).ok_or("Capital state unknown")?
+                    } else if ["ROOT", "THIS", "PREV", "FROM"].contains(&raw) {
+                        match self.scope(raw, c)? {
+                            Scope::State(id) => id,
+                            _ => return Err("State comparison target required".into()),
+                        }
+                    } else {
+                        let n = self.num(raw, c)?;
+                        if !n.is_finite() || n.fract() != 0. || n < 1. || n > f64::from(u32::MAX) {
+                            return Err("Invalid state id".into());
+                        }
+                        n as u32
+                    };
+                    current == target
+                }
                 "has_global_flag" => self.globals.contains(atom(e)?),
                 "tag" | "original_tag" => {
                     let Scope::Country(tag) = &c.scope else {
@@ -1024,6 +1344,19 @@ impl<'a> Journal<'a> {
                         self.conditions(&instantiate(&raw, e)?, c, d + 1)?
                     }
                 }
+                k if k.starts_with("any_") && e.block().is_some() => {
+                    let scopes = self.iterator_scopes(k, c)?;
+                    let b = body(e)?;
+                    let mut any = false;
+                    for s in scopes {
+                        self.step(d)?;
+                        if self.conditions(b, &c.enter(s), d + 1)? {
+                            any = true;
+                            break;
+                        }
+                    }
+                    any
+                }
                 k if e.block().is_some() && self.scope(k, c).is_ok() => {
                     self.conditions(body(e)?, &c.enter(self.scope(k, c)?), d + 1)?
                 }
@@ -1085,18 +1418,50 @@ impl<'a> Journal<'a> {
     /// Candidates of a scope iterator in deterministic (tag / id) order.
     fn iterator_scopes(&self, key: &str, c: &Context) -> Result<Vec<Scope>, String> {
         let kind = key.split_once('_').map_or(key, |(_, rest)| rest);
-        if matches!(kind, "country" | "other_country") {
-            let me = if kind == "other_country" {
-                Some(self.tag(c)?)
-            } else {
+        if matches!(
+            kind,
+            "country"
+                | "other_country"
+                | "allied_country"
+                | "enemy_country"
+                | "neighbor_country"
+                | "subject_country"
+        ) {
+            let me = if kind == "country" {
                 None
+            } else {
+                Some(self.tag(c)?)
             };
             return Ok(self
                 .s
                 .world
                 .countries
                 .keys()
-                .filter(|t| !self.state.inactive.contains(*t) && Some(*t) != me.as_ref())
+                .filter(|t| !self.state.inactive.contains(*t))
+                .filter(|t| {
+                    let reference = me.as_deref();
+                    if reference == Some(t.as_str()) {
+                        return false;
+                    }
+                    match (kind, reference) {
+                        ("allied_country", Some(other)) => {
+                            match (
+                                self.s.peace.faction_of(other),
+                                self.s.peace.faction_of(t),
+                            ) {
+                                (Some(a), Some(b)) => a.name == b.name,
+                                _ => false,
+                            }
+                        }
+                        ("enemy_country", Some(other)) => self.s.military.at_war(other, t),
+                        ("neighbor_country", Some(other)) => self.countries_neighbor(other, t),
+                        ("subject_country", Some(other)) => {
+                            self.s.peace.subjects.get(t.as_str()).map(String::as_str)
+                                == Some(other)
+                        }
+                        _ => true,
+                    }
+                })
                 .cloned()
                 .map(Scope::Country)
                 .collect());
@@ -1123,6 +1488,186 @@ impl<'a> Journal<'a> {
             .collect())
     }
 
+    /// Remove a completed focus (optionally cascading through focuses whose
+    /// prerequisite groups become unmet) and run each `on_uncomplete` block.
+    fn uncomplete_focus(
+        &mut self,
+        tag: &str,
+        id: &str,
+        children: bool,
+        refund_political_power: bool,
+        c: &Context,
+        d: usize,
+    ) -> Result<(), String> {
+        let key = format!("focus:{id}");
+        self.cat
+            .scripts
+            .sources
+            .get(&key)
+            .ok_or_else(|| format!("Missing focus {id}"))?;
+        let mut removed = vec![id.to_owned()];
+        {
+            let mut r = self.research(tag);
+            r.context.completed_focuses.remove(id);
+        }
+        self.state
+            .to_mut()
+            .focuses
+            .bypassed
+            .entry(tag.into())
+            .or_default()
+            .remove(id);
+        if children {
+            loop {
+                let completed: BTreeSet<String> =
+                    self.research(tag).context.completed_focuses.clone();
+                if completed.is_empty() {
+                    break;
+                }
+                let mut next = Vec::new();
+                for fid in &completed {
+                    let Some(src) = self.cat.scripts.sources.get(&format!("focus:{fid}")) else {
+                        continue;
+                    };
+                    let groups: Vec<_> = src
+                        .raw
+                        .iter()
+                        .filter(|e| e.key == "prerequisite")
+                        .collect();
+                    if groups.is_empty() {
+                        continue;
+                    }
+                    // Prerequisite groups are ANDed and the `focus` entries
+                    // inside one group are ORed, matching `dependencies`.
+                    let mut all_met = true;
+                    for group in groups {
+                        let b = group.block().ok_or("Prerequisite requires block")?;
+                        let group_met = b.is_empty()
+                            || b.iter().filter(|e| e.key == "focus").any(|e| {
+                                e.atom()
+                                    .is_some_and(|parent| completed.contains(parent))
+                            });
+                        if !group_met {
+                            all_met = false;
+                            break;
+                        }
+                    }
+                    if !all_met {
+                        next.push(fid.clone());
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                for fid in next {
+                    {
+                        let mut r = self.research(tag);
+                        r.context.completed_focuses.remove(&fid);
+                    }
+                    self.state
+                        .to_mut()
+                        .focuses
+                        .bypassed
+                        .entry(tag.into())
+                        .or_default()
+                        .remove(&fid);
+                    removed.push(fid);
+                }
+            }
+        }
+        // An in-progress focus is cancelled when the uncompleted focuses were
+        // its prerequisites. Unlike a manual stop, this loses the progress;
+        // `refund_political_power` then returns the PP invested in it.
+        let canceled = {
+            let active = self.state.focuses.active.get(tag).cloned();
+            match active {
+                Some(active) if !self.active_focus_prerequisites_met(tag, &active.id)? => {
+                    if let Some(src) = self
+                        .cat
+                        .scripts
+                        .sources
+                        .get(&format!("focus:{}", active.id))
+                    {
+                        let effects = pdx::block(&src.raw, "cancel_effect").unwrap_or(&[]).to_vec();
+                        if !effects.is_empty() {
+                            let source = src.source.clone();
+                            self.execute(&effects, c, &source, d + 1)?;
+                        }
+                    }
+                    let f = self.state.to_mut().focuses.active.remove(tag);
+                    self.state.to_mut().focuses.failures.remove(tag);
+                    f
+                }
+                _ => None,
+            }
+        };
+        if refund_political_power {
+            if let Some(active) = canceled {
+                let cost = crate::politics::static_value(
+                    self.cat,
+                    "gain_focus",
+                    "political_power_cost",
+                )
+                .unwrap_or(0.);
+                let gain = crate::politics::static_value(
+                    self.cat,
+                    "gain_focus",
+                    "political_power_gain",
+                )
+                .unwrap_or(0.);
+                let per_day = (cost - gain).max(0.);
+                let refund = active.progress * per_day;
+                if refund.is_finite() && refund > 0. {
+                    let (min, max) = crate::politics::limits(self.cat)?;
+                    if let Some(p) = self.state.to_mut().countries.get_mut(tag) {
+                        if let Some(power) = p.power.as_mut() {
+                            *power = (*power + refund).clamp(min, max);
+                        }
+                    }
+                }
+            }
+        }
+        for fid in removed {
+            if let Some(src) = self.cat.scripts.sources.get(&format!("focus:{fid}")) {
+                let effects = pdx::block(&src.raw, "on_uncomplete").unwrap_or(&[]).to_vec();
+                if !effects.is_empty() {
+                    let source = src.source.clone();
+                    self.execute(&effects, c, &source, d + 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an active focus still satisfies its prerequisites. `unlocked`
+    /// focuses ignore their prerequisite groups, matching `dependencies`.
+    fn active_focus_prerequisites_met(&mut self, tag: &str, id: &str) -> Result<bool, String> {
+        if self
+            .state
+            .focuses
+            .unlocked
+            .get(tag)
+            .is_some_and(|set| set.contains(id))
+        {
+            return Ok(true);
+        }
+        let completed = self.research(tag).context.completed_focuses.clone();
+        let Some(src) = self.cat.scripts.sources.get(&format!("focus:{id}")) else {
+            return Ok(true);
+        };
+        for group in src.raw.iter().filter(|e| e.key == "prerequisite") {
+            let b = group.block().ok_or("Prerequisite requires block")?;
+            let met = b.is_empty()
+                || b.iter().filter(|e| e.key == "focus").any(|e| {
+                    e.atom()
+                        .is_some_and(|parent| completed.contains(parent))
+                });
+            if !met {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     fn effect(&mut self, e: &Entry, c: &Context, source: &str, d: usize) -> Result<(), String> {
         match e.key.as_str() {
             "activate_mission" => self.activate_mission(c, atom(e)?, d + 1),
@@ -1289,6 +1834,49 @@ impl<'a> Journal<'a> {
                 }
                 self.state.to_mut().focuses.failures.remove(&t);
                 self.completing.remove(&(t, id));
+                Ok(())
+            }
+            "unlock_national_focus" => {
+                let t = self.tag(c)?;
+                let id = atom(e)?.to_owned();
+                if !self
+                    .cat
+                    .scripts
+                    .sources
+                    .contains_key(&format!("focus:{id}"))
+                {
+                    return Err(format!("Missing focus {id}"));
+                }
+                self.state
+                    .to_mut()
+                    .focuses
+                    .unlocked
+                    .entry(t)
+                    .or_default()
+                    .insert(id);
+                Ok(())
+            }
+            "uncomplete_national_focus" => {
+                let t = self.tag(c)?;
+                let (id, children, refund) = match e.block() {
+                    Some(b) => {
+                        fields(e, &["focus", "uncomplete_children", "refund_political_power"])?;
+                        let id = field(b, "focus")?.to_owned();
+                        let children = match pdx::atom(b, "uncomplete_children") {
+                            None | Some("no") => false,
+                            Some("yes") => true,
+                            Some(_) => return Err("uncomplete_children requires bool".into()),
+                        };
+                        let refund = match pdx::atom(b, "refund_political_power") {
+                            None | Some("no") => false,
+                            Some("yes") => true,
+                            Some(_) => return Err("refund_political_power requires bool".into()),
+                        };
+                        (id, children, refund)
+                    }
+                    None => (atom(e)?.to_owned(), false, false),
+                };
+                self.uncomplete_focus(&t, &id, children, refund, c, d)?;
                 Ok(())
             }
             "set_politics" => {
@@ -1562,6 +2150,203 @@ impl<'a> Journal<'a> {
                 *v = integral(*v, n)?;
                 Ok(())
             }
+            "navy_experience" | "air_experience" => {
+                let t = self.tag(c)?;
+                let n = self.num(atom(e)?, c)?;
+                if !n.is_finite() {
+                    return Err("Invalid experience amount".into());
+                }
+                let st = self.state.to_mut();
+                let map = if e.key == "navy_experience" {
+                    &mut st.navy_xp
+                } else {
+                    &mut st.air_xp
+                };
+                let v = map.entry(t).or_insert(0.);
+                *v = (*v + n).clamp(0., crate::warfare::ARMY_XP_CAP);
+                Ok(())
+            }
+            "set_cosmetic_tag" | "clr_cosmetic_tag" => {
+                let t = self.tag(c)?;
+                let st = self.state.to_mut();
+                if e.key == "clr_cosmetic_tag" {
+                    st.cosmetic_tags.remove(&t);
+                } else {
+                    st.cosmetic_tags.insert(t, atom(e)?.to_owned());
+                }
+                Ok(())
+            }
+            "set_rule" => {
+                let t = self.tag(c)?;
+                let rules: Vec<(String, String)> = body(e)?
+                    .iter()
+                    .map(|r| Ok((r.key.clone(), atom(r)?.to_owned())))
+                    .collect::<Result<_, String>>()?;
+                if rules.is_empty() {
+                    return Err("set_rule requires at least one rule".into());
+                }
+                let map = self
+                    .state
+                    .to_mut()
+                    .country_rules
+                    .entry(t)
+                    .or_default();
+                for (rule, value) in rules {
+                    map.insert(rule, value);
+                }
+                Ok(())
+            }
+            "add_ai_strategy" => {
+                let t = self.tag(c)?;
+                let b = body(e)?;
+                let kind = field(b, "type")?;
+                let value = self.num(field(b, "value")?, c)?;
+                if !value.is_finite() {
+                    return Err("Invalid AI strategy value".into());
+                }
+                let key = match b.iter().find(|e| e.key == "id") {
+                    Some(id) => format!("{kind}:{}", atom(id)?),
+                    None => kind.to_owned(),
+                };
+                self.state
+                    .to_mut()
+                    .ai_strategies
+                    .entry(t)
+                    .or_default()
+                    .insert(key, value);
+                Ok(())
+            }
+            "add_opinion_modifier" | "remove_opinion_modifier" => {
+                let t = self.tag(c)?;
+                let b = body(e)?;
+                let other = self.country_arg(field(b, "target")?, c)?;
+                let modifier = field(b, "modifier")?;
+                if !self.cat.scripts.opinion_values.contains_key(modifier) {
+                    return Err(format!("Unknown opinion modifier {modifier}"));
+                }
+                let map = self
+                    .state
+                    .to_mut()
+                    .opinions
+                    .entry(t)
+                    .or_default()
+                    .entry(other)
+                    .or_default();
+                if e.key == "add_opinion_modifier" {
+                    map.insert(modifier.to_owned());
+                } else {
+                    map.remove(modifier);
+                }
+                Ok(())
+            }
+            "create_wargoal" => {
+                let t = self.tag(c)?;
+                let b = body(e)?;
+                let kind = field(b, "type")?;
+                if !self.cat.scripts.wargoal_types.is_empty()
+                    && !self.cat.scripts.wargoal_types.contains(kind)
+                {
+                    return Err(format!("Unknown wargoal type {kind}"));
+                }
+                let target = self.country_arg(field(b, "target")?, c)?;
+                for f in b {
+                    if !["type", "target", "generator", "expire"].contains(&f.key.as_str()) {
+                        return Err(format!("Unsupported create_wargoal field {}", f.key));
+                    }
+                    if f.key == "expire" {
+                        let n = self.num(atom(f)?, c)?;
+                        if !n.is_finite() || n < 0. {
+                            return Err("Invalid wargoal expiry".into());
+                        }
+                    }
+                }
+                self.state
+                    .to_mut()
+                    .wargoals
+                    .entry(t)
+                    .or_default()
+                    .entry(target)
+                    .or_default()
+                    .insert(kind.to_owned());
+                Ok(())
+            }
+            "add_resource" => {
+                let Scope::State(id) = c.scope else {
+                    return Err("State required".into());
+                };
+                let b = body(e)?;
+                let kind = field(b, "type")?;
+                let n = self.num(field(b, "amount")?, c)?;
+                let old = self
+                    .resources
+                    .get(&id)
+                    .and_then(|m| m.get(kind))
+                    .copied()
+                    .or_else(|| {
+                        self.s
+                            .world
+                            .resources_by_state
+                            .get(&id)
+                            .and_then(|m| m.get(kind))
+                            .copied()
+                    })
+                    .unwrap_or(0);
+                let next = integral(u64::from(old), n)?;
+                let next = u32::try_from(next).map_err(|_| "Resource overflow")?;
+                self.resources
+                    .entry(id)
+                    .or_insert_with(|| {
+                        self.s
+                            .world
+                            .resources_by_state
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .insert(kind.to_owned(), next);
+                Ok(())
+            }
+            "create_faction" => {
+                let t = self.tag(c)?;
+                let name = e
+                    .atom()
+                    .map(str::to_owned)
+                    .or_else(|| e.block().and_then(|b| pdx::atom(b, "name")).map(str::to_owned))
+                    .ok_or("create_faction requires a name")?;
+                if name.trim().is_empty() {
+                    return Err("Empty faction name".into());
+                }
+                self.factions.push(FactionOp::Create { name, leader: t });
+                Ok(())
+            }
+            "set_faction_name" => {
+                let t = self.tag(c)?;
+                let name = atom(e)?.to_owned();
+                if name.trim().is_empty() {
+                    return Err("Empty faction name".into());
+                }
+                self.factions.push(FactionOp::Rename { actor: t, name });
+                Ok(())
+            }
+            "add_to_faction" => {
+                let t = self.tag(c)?;
+                let target = self.country_arg(atom(e)?, c)?;
+                self.factions.push(FactionOp::Join { member: t, target });
+                Ok(())
+            }
+            "remove_from_faction" => {
+                let t = self.tag(c)?;
+                // The argument names the faction's country; membership is per country.
+                self.country_arg(atom(e)?, c)?;
+                self.factions.push(FactionOp::Leave { member: t });
+                Ok(())
+            }
+            "set_faction_leader" => {
+                let t = self.tag(c)?;
+                let leader = self.country_arg(atom(e)?, c)?;
+                self.factions.push(FactionOp::SetLeader { actor: t, leader });
+                Ok(())
+            }
             "add_political_power"
             | "add_stability"
             | "add_war_support"
@@ -1720,7 +2505,7 @@ impl<'a> Journal<'a> {
                 self.retired.insert(id.into());
                 Ok(())
             }
-            "country_event" => {
+            "country_event" | "news_event" => {
                 let b = body(e)?;
                 let id = field(b, "id")?;
                 let (origin, raw) = event(self.cat, id)?;
@@ -1811,6 +2596,8 @@ impl GameSession {
             xp,
             economy,
             relations,
+            resources,
+            factions,
             retired,
             globals,
             ..
@@ -1824,6 +2611,8 @@ impl GameSession {
             || !xp.is_empty()
             || !economy.is_empty()
             || !relations.is_empty()
+            || !resources.is_empty()
+            || !factions.is_empty()
             || !retired.is_empty();
         let campaign_inputs_changed = matches!(
             &state,
@@ -1870,6 +2659,59 @@ impl GameSession {
             let state = self.world.states.get_mut(&id).unwrap();
             state.cores = cores;
             state.claims = claims;
+        }
+        for (id, deposits) in resources {
+            self.world.resources_by_state.insert(id, deposits);
+        }
+        for op in factions {
+            let result = match op {
+                FactionOp::Create { name, leader } => {
+                    self.peace.create_faction(&self.world, &name, &leader)
+                }
+                FactionOp::Join { member, target } => match self.peace.faction_of(&target) {
+                    Some(faction) => {
+                        let name = faction.name.clone();
+                        self.peace.join_faction(&self.world, &name, &member)
+                    }
+                    None => Err(format!("{target} is not in a faction")),
+                },
+                FactionOp::Leave { member } => self.peace.leave_faction(&member),
+                FactionOp::SetLeader { actor, leader } => {
+                    match self.peace.faction_of(&actor) {
+                        Some(faction) => {
+                            let name = faction.name.clone();
+                            if let Some(f) = self.peace.factions.get_mut(&name) {
+                                f.leader = leader;
+                                Ok(())
+                            } else {
+                                Err("Unknown faction".into())
+                            }
+                        }
+                        None => Err(format!("{actor} is not in a faction")),
+                    }
+                }
+                FactionOp::Rename { actor, name } => match self.peace.faction_of(&actor) {
+                    Some(faction) => {
+                        let old = faction.name.clone();
+                        if self.peace.factions.contains_key(&name) {
+                            Err(format!("Faction {name} already exists"))
+                        } else if let Some(mut f) = self.peace.factions.remove(&old) {
+                            f.name = name.clone();
+                            self.peace.factions.insert(name, f);
+                            Ok(())
+                        } else {
+                            Err("Unknown faction".into())
+                        }
+                    }
+                    None => Err(format!("{actor} is not in a faction")),
+                },
+            };
+            if let Err(e) = result {
+                self.campaign
+                    .politics
+                    .failures
+                    .insert("faction".into(), e);
+            }
         }
         for id in retired {
             self.military.command.commanders.remove(&id);

@@ -25,7 +25,7 @@ fn traverse(
         {
             dynamic.insert(format!("{}:{} {}", e.span.line, e.span.column, e.key));
         }
-        if e.key == "country_event" {
+        if matches!(e.key.as_str(), "country_event" | "news_event") {
             let target = e.block().and_then(|b| pdx::atom(b, "id"));
             if let Some(target) = target {
                 let key = format!("event:{target}:immediate");
@@ -36,7 +36,7 @@ fn traverse(
                     missing.insert(key);
                 }
             } else {
-                dynamic.insert("country_event unresolved ID".into());
+                dynamic.insert(format!("{} unresolved ID", e.key));
             }
         }
         if let Some(effect) = cat.effects.get(&e.key) {

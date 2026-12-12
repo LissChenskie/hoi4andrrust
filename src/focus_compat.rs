@@ -76,8 +76,37 @@ fn walk(
             | "has_war_support"
             | "has_focus_tree"
             | "focus_progress"
-            | "has_dynamic_modifier" => {}
+            | "has_dynamic_modifier"
+            | "exists"
+            | "country_exists"
+            | "has_war_with"
+            | "is_faction_leader"
+            | "is_in_faction_with"
+            | "is_subject_of"
+            | "num_subjects"
+            | "is_major"
+            | "is_historical_focus_on"
+            | "is_ai"
+            | "has_variable"
+            | "has_rule"
+            | "has_cosmetic_tag"
+            | "has_opinion"
+            | "has_wargoal_against"
+            | "is_neighbor_of"
+            | "is_coastal"
+            | "state"
+            | "owns_state"
+            | "controls_state"
+            | "is_owned_by"
+            | "is_controlled_by"
+            | "is_core_of"
+            | "is_claimed_by"
+            | "is_owned_and_controlled_by" => {}
             "has_decision" | "has_active_mission" => {}
+            "capital_scope" => walk(e.block().unwrap_or(&[]), cat, out, depth + 1, budget),
+            k if k.starts_with("any_") && e.block().is_some() => {
+                walk(e.block().unwrap(), cat, out, depth + 1, budget)
+            }
             k if e.block().is_some()
                 && (k.parse::<u32>().is_ok()
                     || k.len() == 3
@@ -175,7 +204,39 @@ pub(crate) fn effect_conditions(
                     }
                 }
             }
-        } else if e.key == "country_event" {
+        } else if e.key == "unlock_national_focus" {
+            match e.atom() {
+                Some(id) if cat.scripts.sources.contains_key(&format!("focus:{id}")) => {}
+                id => {
+                    out.insert(format!("focus:{}", id.unwrap_or("<unresolved>")));
+                }
+            }
+        } else if e.key == "uncomplete_national_focus" {
+            match e
+                .atom()
+                .or_else(|| e.block().and_then(|b| pdx::atom(b, "focus")))
+            {
+                Some(id) => {
+                    if seen.insert(format!("focus:{id}")) {
+                        match cat.scripts.sources.get(&format!("focus:{id}")) {
+                            Some(src) => effect_conditions(
+                                pdx::block(&src.raw, "on_uncomplete").unwrap_or(&[]),
+                                cat,
+                                out,
+                                seen,
+                                depth + 1,
+                            ),
+                            None => {
+                                out.insert(format!("focus:{id}"));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    out.insert("uncomplete_national_focus: unresolved ID".into());
+                }
+            }
+        } else if matches!(e.key.as_str(), "country_event" | "news_event") {
             if let Some(id) = e.block().and_then(|b| pdx::atom(b, "id")) {
                 if seen.insert(format!("event:{id}")) {
                     if let Ok((_, raw)) = script_validation::event(cat, id) {
@@ -336,7 +397,33 @@ pub(crate) fn dependencies(
             } else {
                 missing.insert("complete_national_focus: unresolved ID".into());
             }
-        } else if e.key == "country_event" {
+        } else if e.key == "unlock_national_focus" {
+            match e.atom() {
+                Some(id) if cat.scripts.sources.contains_key(&format!("focus:{id}")) => {}
+                id => {
+                    missing.insert(format!("focus:{}", id.unwrap_or("<unresolved>")));
+                }
+            }
+        } else if e.key == "uncomplete_national_focus" {
+            match e
+                .atom()
+                .or_else(|| e.block().and_then(|b| pdx::atom(b, "focus")))
+            {
+                Some(id) => {
+                    if seen.insert(format!("focus:{id}")) {
+                        match cat.scripts.sources.get(&format!("focus:{id}")) {
+                            Some(src) => dependencies(&src.raw, cat, missing, seen, depth + 1),
+                            None => {
+                                missing.insert(format!("focus:{id}"));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    missing.insert("uncomplete_national_focus: unresolved ID".into());
+                }
+            }
+        } else if matches!(e.key.as_str(), "country_event" | "news_event") {
             let id = e
                 .atom()
                 .or_else(|| e.block().and_then(|b| pdx::atom(b, "id")));
@@ -447,6 +534,7 @@ pub fn report(data: &ResearchDataset) -> Value {
             "select_effect",
             "bypass_effect",
             "cancel_effect",
+            "on_uncomplete",
         ] {
             let b = pdx::block(&src.raw, key).unwrap_or(&[]);
             // Probe each sibling too, so the first unsupported command does not

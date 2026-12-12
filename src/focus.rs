@@ -27,6 +27,14 @@ pub struct FocusCampaign {
     pub active: BTreeMap<String, ActiveFocus>,
     #[serde(default)]
     pub bypassed: BTreeMap<String, BTreeSet<String>>,
+    /// Focuses explicitly made available by `unlock_national_focus`.
+    #[serde(default)]
+    pub unlocked: BTreeMap<String, BTreeSet<String>>,
+    /// Progress carried over from a manually stopped focus, capped by
+    /// `NDefines.NFocus.MAX_SAVED_FOCUS_PROGRESS`. Applied when the next focus
+    /// is selected and cleared on completion.
+    #[serde(default)]
+    pub saved_progress: BTreeMap<String, f64>,
     #[serde(default)]
     pub failures: BTreeMap<String, String>,
     #[serde(default)]
@@ -54,6 +62,18 @@ fn flag(raw: &[Entry], key: &str, default: bool) -> Result<bool, String> {
             _ => Err(format!("{key} requires yes/no")),
         },
     }
+}
+/// Maximum focus progress (in days) that survives stopping a focus.
+fn max_saved_progress(s: &GameSession) -> Result<f64, String> {
+    let value = s
+        .military
+        .catalogue
+        .literal_defines
+        .get("NDefines.NFocus.MAX_SAVED_FOCUS_PROGRESS")
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.)
+        .ok_or("Missing/invalid HOI4 define NDefines.NFocus.MAX_SAVED_FOCUS_PROGRESS")?;
+    Ok(value)
 }
 fn cost(raw: &[Entry], s: &GameSession) -> Result<f64, String> {
     let n = pdx::atom(raw, "cost")
@@ -301,20 +321,28 @@ impl GameSession {
         if c.context.completed_focuses.contains(&src.id) {
             return Err("Focus completed".into());
         }
-        for group in src.raw.iter().filter(|e| e.key == "prerequisite") {
-            let b = group.block().ok_or("Prerequisite requires block")?;
-            let mut met = b.is_empty();
-            for e in b {
-                if e.key != "focus" {
-                    return Err(format!("Unknown prerequisite {}", e.key));
+        let unlocked = self
+            .campaign
+            .focuses
+            .unlocked
+            .get(tag)
+            .is_some_and(|set| set.contains(&src.id));
+        if !unlocked {
+            for group in src.raw.iter().filter(|e| e.key == "prerequisite") {
+                let b = group.block().ok_or("Prerequisite requires block")?;
+                let mut met = b.is_empty();
+                for e in b {
+                    if e.key != "focus" {
+                        return Err(format!("Unknown prerequisite {}", e.key));
+                    }
+                    met |= c
+                        .context
+                        .completed_focuses
+                        .contains(e.atom().ok_or("Focus ID required")?);
                 }
-                met |= c
-                    .context
-                    .completed_focuses
-                    .contains(e.atom().ok_or("Focus ID required")?);
-            }
-            if !met {
-                return Err("Unmet prerequisite group".into());
+                if !met {
+                    return Err("Unmet prerequisite group".into());
+                }
             }
         }
         for other in hoi4_mobile::focus_data::references(&src.raw, "mutually_exclusive") {
@@ -466,12 +494,21 @@ impl GameSession {
             self.campaign.focuses = before;
             return Err(e);
         }
+        // Selecting a focus immediately applies any progress saved from a
+        // manually stopped focus; the bank is consumed either way.
+        let saved_progress = self
+            .campaign
+            .focuses
+            .saved_progress
+            .remove(tag)
+            .unwrap_or(0.)
+            .max(0.);
         self.campaign.focuses.active.insert(
             tag.into(),
             ActiveFocus {
                 id: id.into(),
                 tree,
-                progress: 0.,
+                progress: saved_progress,
                 required,
                 begun: self.clock.elapsed_hours,
                 blocked: None,
@@ -508,6 +545,16 @@ impl GameSession {
             cat,
             rules,
         )?;
+        // A manually stopped focus keeps at most MAX_SAVED_FOCUS_PROGRESS days
+        // of progress for the next selection.
+        let cap = max_saved_progress(self)?;
+        let banked = f.progress.clamp(0., cap);
+        if banked > 0. {
+            self.campaign
+                .focuses
+                .saved_progress
+                .insert(tag.into(), banked);
+        }
         self.campaign.focuses.active.remove(tag);
         Ok(())
     }
@@ -533,6 +580,7 @@ impl GameSession {
             c.context.completed_focuses.insert(id.into());
             c.revision = c.revision.saturating_add(1);
         }
+        self.campaign.focuses.saved_progress.remove(tag);
         if bypassed {
             self.campaign
                 .focuses
@@ -878,6 +926,7 @@ pub(crate) mod tests {
             ("FOCUS_POINT_DAYS", 7.),
             ("FOCUS_PROGRESS_PEACE", 1.),
             ("FOCUS_PROGRESS_WAR", 1.),
+            ("MAX_SAVED_FOCUS_PROGRESS", 10.),
         ] {
             db.literal_defines.insert(format!("NDefines.NFocus.{k}"), n);
         }
@@ -1229,6 +1278,169 @@ pub(crate) mod tests {
         assert!(s.begin_focus("A", "first", &cat, &rules).is_err());
         assert_eq!(serde_json::to_value(&s.campaign).unwrap(), before);
     }
+    #[test]
+    fn unlock_and_uncomplete_national_focus_follow_source_semantics() {
+        let (mut s, mut cat, rules) = prepared();
+        source(
+            &mut cat,
+            "first",
+            "id=first cost=1 completion_reward={add_political_power=5} on_uncomplete={add_political_power=1}",
+        );
+        assert!(
+            s.begin_focus("A", "second", &cat, &rules).is_err(),
+            "prerequisite must gate the focus"
+        );
+        let unlock = pdx::parse_pdx("unlock_national_focus=second").unwrap();
+        s.campaign_effects(
+            &Context::country("A"),
+            &unlock,
+            "test",
+            &cat,
+            &rules,
+        )
+        .unwrap();
+        s.begin_focus("A", "second", &cat, &rules).unwrap();
+
+        let complete = pdx::parse_pdx(
+            "complete_national_focus=first complete_national_focus=second",
+        )
+        .unwrap();
+        s.campaign_effects(
+            &Context::country("A"),
+            &complete,
+            "test",
+            &cat,
+            &rules,
+        )
+        .unwrap();
+        let completed = |s: &GameSession, id: &str| {
+            s.research.countries["A"]
+                .context
+                .completed_focuses
+                .contains(id)
+        };
+        assert!(completed(&s, "first") && completed(&s, "second"));
+        let before = s.campaign.countries["A"].power.unwrap();
+
+        let uncomplete = pdx::parse_pdx(
+            "uncomplete_national_focus={focus=first uncomplete_children=yes}",
+        )
+        .unwrap();
+        s.campaign_effects(
+            &Context::country("A"),
+            &uncomplete,
+            "test",
+            &cat,
+            &rules,
+        )
+        .unwrap();
+        assert!(!completed(&s, "first"));
+        assert!(!completed(&s, "second"), "completed child must cascade");
+        // `on_uncomplete` ran exactly once for the direct focus (PP +1).
+        assert_eq!(s.campaign.countries["A"].power, Some(before + 1.));
+        // The explicit unlock survives uncompletion.
+        s.begin_focus("A", "second", &cat, &rules).unwrap();
+    }
+
+    #[test]
+    fn manual_cancel_banks_saved_focus_progress_capped_by_define() {
+        let (mut s, mut cat, rules) = prepared();
+        source(
+            &mut cat,
+            "long",
+            "id=long cost=4 completion_reward={add_political_power=1}",
+        );
+        s.begin_focus("A", "long", &cat, &rules).unwrap();
+        for _ in 0..15 {
+            day(&mut s, &cat, &rules);
+        }
+        assert_eq!(s.campaign.focuses.active["A"].progress, 15.);
+        s.cancel_focus("A", &cat, &rules).unwrap();
+        // A manual stop keeps at most MAX_SAVED_FOCUS_PROGRESS (10) days.
+        assert_eq!(s.campaign.focuses.saved_progress["A"], 10.);
+        s.begin_focus("A", "first", &cat, &rules).unwrap();
+        assert_eq!(s.campaign.focuses.active["A"].progress, 10.);
+        assert!(!s.campaign.focuses.saved_progress.contains_key("A"));
+        // The bank makes the 7-day focus finish on the very next day.
+        day(&mut s, &cat, &rules);
+        assert!(s.research.countries["A"]
+            .context
+            .completed_focuses
+            .contains("first"));
+        assert!(!s.campaign.focuses.saved_progress.contains_key("A"));
+    }
+
+    #[test]
+    fn uncomplete_cancels_active_child_and_refunds_invested_pp() {
+        let (mut s, mut cat, rules) = prepared();
+        source(
+            &mut cat,
+            "parent",
+            "id=parent cost=1 on_uncomplete={add_political_power=1}",
+        );
+        source(
+            &mut cat,
+            "child",
+            "id=child cost=4 prerequisite={focus=parent}",
+        );
+        let complete = pdx::parse_pdx("complete_national_focus=parent").unwrap();
+        s.campaign_effects(&Context::country("A"), &complete, "test", &cat, &rules)
+            .unwrap();
+        s.begin_focus("A", "child", &cat, &rules).unwrap();
+        for _ in 0..5 {
+            day(&mut s, &cat, &rules);
+        }
+        assert_eq!(s.campaign.focuses.active["A"].progress, 5.);
+        let before = s.campaign.countries["A"].power.unwrap();
+        let uncomplete = pdx::parse_pdx(
+            "uncomplete_national_focus={focus=parent refund_political_power=yes}",
+        )
+        .unwrap();
+        s.campaign_effects(&Context::country("A"), &uncomplete, "test", &cat, &rules)
+            .unwrap();
+        assert!(!s.campaign.focuses.active.contains_key("A"));
+        assert!(!s.research.countries["A"]
+            .context
+            .completed_focuses
+            .contains("parent"));
+        // 5 invested days refunded at 1 PP/day, plus `on_uncomplete` PP.
+        assert_eq!(s.campaign.countries["A"].power, Some(before + 6.));
+    }
+
+    #[test]
+    fn uncomplete_children_requires_every_prerequisite_group() {
+        let (mut s, mut cat, rules) = prepared();
+        source(&mut cat, "p1", "id=p1 cost=1");
+        source(&mut cat, "p2", "id=p2 cost=1");
+        source(
+            &mut cat,
+            "kid",
+            "id=kid cost=1 prerequisite={focus=p1} prerequisite={focus=p2}",
+        );
+        let complete = pdx::parse_pdx(
+            "complete_national_focus=p1 complete_national_focus=p2 complete_national_focus=kid",
+        )
+        .unwrap();
+        s.campaign_effects(&Context::country("A"), &complete, "test", &cat, &rules)
+            .unwrap();
+        let uncomplete =
+            pdx::parse_pdx("uncomplete_national_focus={focus=p1 uncomplete_children=yes}")
+                .unwrap();
+        s.campaign_effects(&Context::country("A"), &uncomplete, "test", &cat, &rules)
+            .unwrap();
+        assert!(
+            !s.research.countries["A"]
+                .context
+                .completed_focuses
+                .contains("kid"),
+            "a child needs every prerequisite group, not just one"
+        );
+        assert!(s.research.countries["A"]
+            .context
+            .completed_focuses
+            .contains("p2"));
+    }
+
     #[test]
     fn saved_session_resumes_reward_once_and_reward_observes_uncompleted_focus() {
         let (mut s, mut cat, rules) = prepared();

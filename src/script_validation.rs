@@ -24,6 +24,17 @@ pub const SCOPE_ITERATORS: &[&str] = &[
     "random_core_state",
     "every_state",
     "random_state",
+    "any_country",
+    "any_other_country",
+    "any_owned_state",
+    "any_controlled_state",
+    "any_owned_controlled_state",
+    "any_core_state",
+    "any_state",
+    "any_allied_country",
+    "any_enemy_country",
+    "any_neighbor_country",
+    "any_subject_country",
 ];
 
 /// Idea IDs named by `add_ideas` / `remove_ideas` / `swap_ideas`.
@@ -287,7 +298,7 @@ pub fn preflight(b: &[Entry], cat: &ResearchCatalogue) -> Result<(), String> {
                         }
                         Ok(())
                     }
-                    "country_event" => {
+                    "country_event" | "news_event" => {
                         fields(e, &["id", "days", "hours"])?;
                         let id = field(body(e)?, "id")?;
                         if seen.insert(format!("event:{id}")) {
@@ -404,6 +415,33 @@ pub fn preflight(b: &[Entry], cat: &ResearchCatalogue) -> Result<(), String> {
                         }
                         Ok(())
                     }
+                    "unlock_national_focus" => {
+                        let id = atom(e)?;
+                        if !cat.scripts.sources.contains_key(&format!("focus:{id}")) {
+                            return Err(format!("Missing focus {id}"));
+                        }
+                        Ok(())
+                    }
+                    "uncomplete_national_focus" => {
+                        let id = if let Some(id) = e.atom() {
+                            id
+                        } else {
+                            fields(e, &["focus", "uncomplete_children", "refund_political_power"])?;
+                            let b = body(e)?;
+                            for key in ["uncomplete_children", "refund_political_power"] {
+                                if let Some(v) = pdx::atom(b, key) {
+                                    if !["yes", "no"].contains(&v) {
+                                        return Err(format!("{key} requires bool"));
+                                    }
+                                }
+                            }
+                            field(b, "focus")?
+                        };
+                        if !cat.scripts.sources.contains_key(&format!("focus:{id}")) {
+                            return Err(format!("Missing focus {id}"));
+                        }
+                        Ok(())
+                    }
                     "set_politics" => {
                         fields(
                             e,
@@ -465,6 +503,14 @@ pub fn preflight(b: &[Entry], cat: &ResearchCatalogue) -> Result<(), String> {
                     | "add_state_claim"
                     | "remove_state_claim"
                     | "army_experience"
+                    | "navy_experience"
+                    | "air_experience"
+                    | "set_cosmetic_tag"
+                    | "clr_cosmetic_tag"
+                    | "set_faction_name"
+                    | "add_to_faction"
+                    | "remove_from_faction"
+                    | "set_faction_leader"
                     | "set_state_flag"
                     | "clr_state_flag"
                     | "retire_character"
@@ -473,6 +519,67 @@ pub fn preflight(b: &[Entry], cat: &ResearchCatalogue) -> Result<(), String> {
                     | "set_global_flag"
                     | "clr_global_flag" => {
                         atom(e)?;
+                        Ok(())
+                    }
+                    "create_faction" => {
+                        if let Some(name) = e.atom() {
+                            if name.trim().is_empty() {
+                                return Err("Empty faction name".into());
+                            }
+                        } else {
+                            fields(e, &["name"])?;
+                            field(body(e)?, "name")?;
+                        }
+                        Ok(())
+                    }
+                    "set_rule" => {
+                        let b = body(e)?;
+                        if b.is_empty() {
+                            return Err("set_rule requires at least one rule".into());
+                        }
+                        for r in b {
+                            atom(r)?;
+                        }
+                        Ok(())
+                    }
+                    "add_ai_strategy" => {
+                        fields(e, &["type", "id", "value"])?;
+                        field(body(e)?, "type")?;
+                        field(body(e)?, "value")?;
+                        Ok(())
+                    }
+                    "add_opinion_modifier" | "remove_opinion_modifier" => {
+                        fields(e, &["target", "modifier"])?;
+                        let b = body(e)?;
+                        field(b, "target")?;
+                        let modifier = field(b, "modifier")?;
+                        if !cat.scripts.opinion_values.contains_key(modifier) {
+                            return Err(format!("Unknown opinion modifier {modifier}"));
+                        }
+                        Ok(())
+                    }
+                    "create_wargoal" => {
+                        fields(e, &["type", "target", "generator", "expire"])?;
+                        let b = body(e)?;
+                        let kind = field(b, "type")?;
+                        if !cat.scripts.wargoal_types.is_empty()
+                            && !cat.scripts.wargoal_types.contains(kind)
+                        {
+                            return Err(format!("Unknown wargoal type {kind}"));
+                        }
+                        field(b, "target")?;
+                        if let Some(expire) = pdx::atom(b, "expire") {
+                            let n = expire.parse::<f64>().map_err(|_| "Invalid expiry")?;
+                            if !n.is_finite() || n < 0. {
+                                return Err("Invalid expiry".into());
+                            }
+                        }
+                        Ok(())
+                    }
+                    "add_resource" => {
+                        fields(e, &["type", "amount"])?;
+                        field(body(e)?, "type")?;
+                        field(body(e)?, "amount")?;
                         Ok(())
                     }
                     "set_variable"

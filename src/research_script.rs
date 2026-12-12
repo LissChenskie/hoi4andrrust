@@ -85,6 +85,12 @@ pub struct ResearchScripts {
     /// On-actions are additive across files and repeated blocks, in load order.
     #[serde(default)]
     pub on_actions: BTreeMap<String, Vec<ScriptSource>>,
+    /// `common/opinion_modifiers`: modifier ID -> opinion value.
+    #[serde(default)]
+    pub opinion_values: BTreeMap<String, f64>,
+    /// `common/wargoals`: valid wargoal type IDs.
+    #[serde(default)]
+    pub wargoal_types: BTreeSet<String>,
 }
 /// Native set_popularities uses percentages; omitted ideologies have zero.
 pub fn popularities(b: &[Entry]) -> Result<BTreeMap<String, f64>, String> {

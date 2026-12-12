@@ -557,6 +557,109 @@ fn cores_and_claims_effects_iterators_and_triggers_work_atomically() {
     assert!(loaded.world.states[&1].cores.is_empty());
 }
 
+#[test]
+fn focus_reward_storage_predicates_and_faction_effects_match_hoi4() {
+    let mut s = fixture();
+    let mut cat = ResearchCatalogue::default();
+    cat.scripts.opinion_values.insert("good".into(), 25.);
+    cat.scripts.wargoal_types.insert("annex_everything".into());
+    let apply = |s: &mut GameSession, b: &str| {
+        s.campaign_effects(
+            &Context::country("A"),
+            &parse_pdx(b).unwrap(),
+            "fixture",
+            &cat,
+            &Default::default(),
+        )
+    };
+    let flag = |s: &GameSession, f: &str| s.military.countries["A"].modifiers.flags.contains(f);
+
+    apply(
+        &mut s,
+        "set_cosmetic_tag=HUN_KINGDOM set_rule={can_create_factions=yes} \
+         add_ai_strategy={type=send_volunteers_desire id=B value=200} \
+         navy_experience=40 air_experience=30",
+    )
+    .unwrap();
+    assert_eq!(s.campaign.cosmetic_tags["A"], "HUN_KINGDOM");
+    assert_eq!(s.campaign.country_rules["A"]["can_create_factions"], "yes");
+    assert_eq!(s.campaign.ai_strategies["A"]["send_volunteers_desire:B"], 200.);
+    assert_eq!(s.campaign.navy_xp["A"], 40.);
+    assert_eq!(s.campaign.air_xp["A"], 30.);
+
+    apply(
+        &mut s,
+        "if={limit={has_cosmetic_tag=HUN_KINGDOM} set_country_flag=tagged} \
+         if={limit={has_rule={rule=can_create_factions value=yes}} set_country_flag=rule} \
+         if={limit={has_variable=paranoia} set_country_flag=var} \
+         if={limit={exists=B NOT={exists=ZZZ} is_ai=yes} set_country_flag=present}",
+    )
+    .unwrap();
+    for f in ["tagged", "rule", "var", "present"] {
+        assert!(flag(&s, f), "missing {f}");
+    }
+
+    apply(
+        &mut s,
+        "add_opinion_modifier={target=B modifier=good} \
+         if={limit={has_opinion={target=B value>10}} set_country_flag=likes}",
+    )
+    .unwrap();
+    assert!(s.campaign.opinions["A"]["B"].contains("good"));
+    assert!(flag(&s, "likes"));
+
+    apply(
+        &mut s,
+        "create_wargoal={type=annex_everything target=B expire=0} \
+         if={limit={has_wargoal_against=B} set_country_flag=justified}",
+    )
+    .unwrap();
+    assert!(s.campaign.wargoals["A"]["B"].contains("annex_everything"));
+    assert!(flag(&s, "justified"));
+
+    apply(
+        &mut s,
+        "1={add_resource={type=tungsten amount=8} add_resource={type=tungsten amount=-3}}",
+    )
+    .unwrap();
+    assert_eq!(s.world.resources_by_state[&1]["tungsten"], 5);
+
+    // Wars and the any_* condition iterator.
+    s.military.wars.insert(("A".into(), "B".into()));
+    apply(
+        &mut s,
+        "if={limit={has_war_with=B} set_country_flag=war} \
+         if={limit={any_other_country={tag=B}} set_country_flag=any}",
+    )
+    .unwrap();
+    assert!(flag(&s, "war"));
+    assert!(flag(&s, "any"));
+
+    // Factions are created, joined and left in effect order.
+    s.world.countries.insert(
+        "BBB".into(),
+        crate::world::Country {
+            tag: "BBB".into(),
+            state_ids: BTreeSet::new(),
+        },
+    );
+    apply(
+        &mut s,
+        "create_faction=AXIS set_faction_name=ALLIES BBB={add_to_faction=A}",
+    )
+    .unwrap();
+    assert_eq!(s.peace.factions["ALLIES"].leader, "A");
+    assert!(s.peace.factions["ALLIES"].members.contains("BBB"));
+    apply(&mut s, "BBB={remove_from_faction=A}").unwrap();
+    assert!(!s.peace.factions["ALLIES"].members.contains("BBB"));
+
+    // Unsupported targets and unknown modifiers stay explicit errors.
+    let before = snap(&s);
+    assert!(apply(&mut s, "add_opinion_modifier={target=B modifier=missing}").is_err());
+    assert!(apply(&mut s, "create_wargoal={type=missing target=B}").is_err());
+    assert_eq!(snap(&s), before);
+}
+
 /// Display-only effects change nothing and their inner effects never execute.
 #[test]
 fn tooltip_only_effects_change_nothing_and_do_not_run_inner_effects() {
@@ -704,6 +807,47 @@ fn campaign_event_choice_is_applied_once_and_delays_use_real_time() {
         s.research.country("A").unwrap().context.variables["paranoia"],
         5.
     );
+}
+#[test]
+fn news_event_uses_the_same_delayed_event_pipeline() {
+    let mut s = fixture();
+    let mut cat = ResearchCatalogue::default();
+    add_event(
+        &mut cat,
+        "news.1",
+        "id=news.1 is_triggered_only=yes immediate={add_to_variable={var=news_seen value=3}} option={name=ok add_manpower=7}",
+    );
+    s.campaign_effects(
+        &Context::country("A"),
+        &parse_pdx("news_event={id=news.1 days=1}").unwrap(),
+        "fixture",
+        &cat,
+        &Default::default(),
+    )
+    .unwrap();
+    for _ in 0..23 {
+        s.advance_one_hour(
+            &Default::default(),
+            &Default::default(),
+            &cat,
+            &Default::default(),
+        );
+    }
+    assert!(s.campaign.pending.is_empty());
+    s.advance_one_hour(
+        &Default::default(),
+        &Default::default(),
+        &cat,
+        &Default::default(),
+    );
+    assert_eq!(s.campaign.pending.len(), 1);
+    assert_eq!(
+        s.research.country("A").unwrap().context.variables["news_seen"],
+        3.
+    );
+    let id = *s.campaign.pending.keys().next().unwrap();
+    s.choose_campaign_event(id, 0, &cat, &Default::default())
+        .unwrap();
 }
 #[test]
 fn campaign_event_recursion_has_a_per_hour_budget() {
