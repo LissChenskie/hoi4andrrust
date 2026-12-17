@@ -368,6 +368,32 @@ pub fn preflight(b: &[Entry], cat: &ResearchCatalogue) -> Result<(), String> {
                     | "show_ideas_tooltip"
                     | "unlock_decision_tooltip"
                     | "effect_tooltip" => Ok(()),
+                    "show_mio_tooltip"
+                    | "show_unit_leaders_tooltip"
+                    | "unlock_decision_category_tooltip"
+                    | "event_option_tooltip" => {
+                        atom(e)?;
+                        Ok(())
+                    }
+                    "save_event_target_as" => {
+                        let name = atom(e)?;
+                        if name.is_empty()
+                            || !name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+                        {
+                            return Err("Invalid event target name".into());
+                        }
+                        Ok(())
+                    }
+                    "transfer_state" => {
+                        let id = atom(e)?;
+                        let n = id.parse::<f64>().map_err(|_| "Invalid state".to_string())?;
+                        if !n.is_finite() || n.fract() != 0.0 || n < 1.0 {
+                            return Err("Invalid state".into());
+                        }
+                        Ok(())
+                    }
                     "mark_focus_tree_layout_dirty" => {
                         if atom(e)? != "yes" {
                             return Err("Layout invalidation requires yes".into());
@@ -625,6 +651,9 @@ pub fn preflight(b: &[Entry], cat: &ResearchCatalogue) -> Result<(), String> {
                             && k.bytes()
                                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())) =>
                     {
+                        walk(body(e)?, cat, seen, budget, d + 1)
+                    }
+                    k if k.starts_with("event_target:") && e.block().is_some() => {
                         walk(body(e)?, cat, seen, budget, d + 1)
                     }
                     _ => Err(format!("Unsupported effect {}", e.key)),

@@ -997,11 +997,17 @@ pub fn unsupported_predicates(entries: &[Entry]) -> BTreeSet<String> {
             | "date"
             | "has_game_rule"
             | "check_variable"
-            | "has_template_containing_unit" => {}
+            | "has_template_containing_unit"
+            | "is_capital"
+            | "is_on_continent"
+            | "capital_scope" => {}
             other => {
-                out.insert(other.into());
-            }
-        }
+                if other.starts_with("event_target:") && e.block().is_some() {
+                    out.extend(unsupported_predicates(e.block().unwrap()));
+                } else {
+                    out.insert(other.into());
+                }
+            }        }
     }
     out
 }

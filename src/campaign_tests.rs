@@ -1710,3 +1710,59 @@ fn post_annex_callback_failure_is_saved_and_not_repeated() {
         .validate(&s.world, s.clock.elapsed_hours)
         .unwrap();
 }
+
+#[test]
+fn event_target_scope_is_saved_and_resolved() {
+    let mut s = fixture();
+    let cat = ResearchCatalogue::default();
+    s.campaign_effects(
+        &Context::country("A"),
+        &parse_pdx("save_event_target_as=tgt").unwrap(),
+        "fixture",
+        &cat,
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(
+        s.campaign.event_targets.contains_key("tgt"),
+        "event target must be saved"
+    );
+    // `tag = event_target:tgt` resolves to the saved Country("A") scope.
+    s.campaign_effects(
+        &Context::country("A"),
+        &parse_pdx("if={limit={tag=event_target:tgt} set_global_flag=G3}").unwrap(),
+        "fixture",
+        &cat,
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(s.research.global_flags.contains(&"G3".to_string()));
+    // A saved scope block runs its effects in the saved scope.
+    s.campaign_effects(
+        &Context::country("A"),
+        &parse_pdx("event_target:tgt = { set_global_flag=G2 }").unwrap(),
+        "fixture",
+        &cat,
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(s.research.global_flags.contains(&"G2".to_string()));
+}
+
+#[test]
+fn transfer_state_moves_owner_and_control() {
+    let mut s = fixture();
+    let cat = ResearchCatalogue::default();
+    s.campaign_effects(
+        &Context::country("B"),
+        &parse_pdx("transfer_state = 2").unwrap(),
+        "fixture",
+        &cat,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        s.world.states.get(&2).unwrap().owner.as_deref(),
+        Some("B")
+    );
+}

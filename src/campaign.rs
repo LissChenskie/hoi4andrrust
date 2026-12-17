@@ -22,6 +22,23 @@ pub mod decisions;
 pub mod on_actions;
 const STEPS: usize = 10000;
 const QUEUE: usize = 4096;
+
+/// HOI4 continent identifiers (`continent.txt` order: europe, north_america,
+/// south_america, oceania, africa, asia; index 0 is unknown).
+fn continent_id(name: &str) -> Result<u32, String> {
+    match name {
+        "europe" => Ok(1),
+        "north_america" => Ok(2),
+        "south_america" => Ok(3),
+        "oceania" => Ok(4),
+        "africa" => Ok(5),
+        "asia" => Ok(6),
+        n => n
+            .parse::<u32>()
+            .map_err(|_| format!("Unknown continent {n}")),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scope {
     Global,
@@ -146,6 +163,9 @@ pub struct CampaignState {
     /// `country -> cosmetic tag` from `set_cosmetic_tag`.
     #[serde(default)]
     pub cosmetic_tags: BTreeMap<String, String>,
+    /// `event_target:<name>` -> saved scope from `save_event_target_as`.
+    #[serde(default)]
+    pub event_targets: BTreeMap<String, Scope>,
     /// `country -> rule -> value` from `set_rule`, backing `has_rule`.
     #[serde(default)]
     pub country_rules: BTreeMap<String, BTreeMap<String, String>>,
@@ -185,6 +205,7 @@ impl Default for CampaignState {
             wargoals: BTreeMap::new(),
             ai_strategies: BTreeMap::new(),
             cosmetic_tags: BTreeMap::new(),
+            event_targets: BTreeMap::new(),
             country_rules: BTreeMap::new(),
             opinions: BTreeMap::new(),
             navy_xp: BTreeMap::new(),
@@ -401,6 +422,8 @@ struct Journal<'a> {
     relations: BTreeMap<u32, (BTreeSet<String>, BTreeSet<String>)>,
     /// Staged strategic-resource deposits per state, committed to `world`.
     resources: BTreeMap<u32, BTreeMap<String, u32>>,
+    /// Staged state owner changes from `transfer_state`.
+    transfers: BTreeMap<u32, Option<String>>,
     /// Staged faction operations from focus/decision effects, applied in order.
     factions: Vec<FactionOp>,
     retired: BTreeSet<String>,
@@ -500,6 +523,7 @@ impl<'a> Journal<'a> {
             economy: BTreeMap::new(),
             relations: BTreeMap::new(),
             resources: BTreeMap::new(),
+            transfers: BTreeMap::new(),
             factions: Vec::new(),
             retired: BTreeSet::new(),
             globals: s.research.global_flags.clone(),
@@ -552,11 +576,23 @@ impl<'a> Journal<'a> {
         }
         Ok(self.relations.get_mut(&id).expect("inserted above"))
     }
+    /// Staged new owner for a state transferred with `transfer_state`.
+    fn state_transfer(&mut self, id: u32) -> Result<&mut Option<String>, String> {
+        if !self.transfers.contains_key(&id) {
+            if !self.s.world.states.contains_key(&id) {
+                return Err(format!("Unknown state {id}"));
+            }
+            self.transfers.insert(id, None);
+        }
+        Ok(self.transfers.get_mut(&id).expect("inserted above"))
+    }
     /// A country argument: a scope keyword (ROOT, THIS, FROM, PREV, owner,
     /// controller) or a tag. Tags need not exist on the map: cores and claims
     /// of countries that are not in play yet are legitimate.
     fn country_arg(&self, raw: &str, c: &Context) -> Result<String, String> {
-        if ["ROOT", "THIS", "FROM", "PREV", "owner", "controller"].contains(&raw) {
+        if raw.starts_with("event_target:")
+            || ["ROOT", "THIS", "FROM", "PREV", "owner", "controller"].contains(&raw)
+        {
             return match self.scope(raw, c)? {
                 Scope::Country(t) => Ok(t),
                 _ => Err(format!("Country required for {raw}")),
@@ -772,6 +808,11 @@ impl<'a> Journal<'a> {
                     None
                 }
             }
+            k if k.starts_with("event_target:") => self
+                .state
+                .event_targets
+                .get(&k["event_target:".len()..])
+                .cloned(),
             k if self.s.world.countries.contains_key(k) => Some(Scope::Country(k.into())),
             k => k
                 .parse()
@@ -1211,6 +1252,44 @@ impl<'a> Journal<'a> {
                         _ => return Err("Invalid is_coastal".into()),
                     }
                 }
+                "is_capital" => {
+                    let Scope::State(id) = c.scope else {
+                        return Err("State required".into());
+                    };
+                    let state_capital = self
+                        .s
+                        .world
+                        .states
+                        .get(&id)
+                        .and_then(|s| s.owner.clone())
+                        .is_some_and(|t| self.capital_state(&t) == Some(id));
+                    match atom(e)? {
+                        "yes" => state_capital,
+                        "no" => !state_capital,
+                        t => self.capital_state(t) == Some(id),
+                    }
+                }
+                "is_on_continent" => {
+                    let Scope::State(id) = c.scope else {
+                        return Err("State required".into());
+                    };
+                    let want = continent_id(atom(e)?)?;
+                    let Some(state) = self.s.world.states.get(&id) else {
+                        return Ok(false);
+                    };
+                    let actual = state
+                        .province_ids
+                        .iter()
+                        .find_map(|p| {
+                            self.s
+                                .world
+                                .geography
+                                .provinces
+                                .get(p)
+                                .map(|g| g.definition.continent)
+                        });
+                    actual == Some(want)
+                }
                 "state" => {
                     let Scope::State(current) = c.scope else {
                         return Err("State required".into());
@@ -1248,6 +1327,8 @@ impl<'a> Journal<'a> {
                             Scope::Country(t) => t,
                             _ => return Err("Country comparison target required".into()),
                         }
+                    } else if raw.starts_with("event_target:") {
+                        self.country_arg(raw, c)?
                     } else {
                         raw.to_owned()
                     };
@@ -2021,6 +2102,39 @@ impl<'a> Journal<'a> {
                 }
                 Ok(())
             }
+            // Display-only tooltip effects: they change no game state and,
+            // like `custom_effect_tooltip`, their bodies are not executed.
+            "show_mio_tooltip"
+            | "show_unit_leaders_tooltip"
+            | "unlock_decision_category_tooltip"
+            | "event_option_tooltip" => {
+                atom(e)?;
+                Ok(())
+            }
+            "save_event_target_as" => {
+                let name = atom(e)?;
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+                {
+                    return Err("Invalid event target name".into());
+                }
+                if matches!(c.scope, Scope::Global) {
+                    return Err("Event target requires non-global scope".into());
+                }
+                self.state
+                    .to_mut()
+                    .event_targets
+                    .insert(name.into(), c.scope.clone());
+                Ok(())
+            }
+            "transfer_state" => {
+                let id = self.state_arg(atom(e)?, c)?;
+                let t = self.tag(c)?;
+                self.state_transfer(id)?.replace(t);
+                Ok(())
+            }
             "set_state_flag" | "clr_state_flag" => {
                 let Scope::State(id) = c.scope else {
                     return Err("State required".into());
@@ -2597,6 +2711,7 @@ impl GameSession {
             economy,
             relations,
             resources,
+            transfers,
             factions,
             retired,
             globals,
@@ -2612,6 +2727,7 @@ impl GameSession {
             || !economy.is_empty()
             || !relations.is_empty()
             || !resources.is_empty()
+            || !transfers.is_empty()
             || !factions.is_empty()
             || !retired.is_empty();
         let campaign_inputs_changed = matches!(
@@ -2662,6 +2778,9 @@ impl GameSession {
         }
         for (id, deposits) in resources {
             self.world.resources_by_state.insert(id, deposits);
+        }
+        for (id, owner) in transfers {
+            let _ = self.world.set_state_owner(id, owner.as_deref());
         }
         for op in factions {
             let result = match op {

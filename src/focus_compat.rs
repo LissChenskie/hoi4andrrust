@@ -95,6 +95,8 @@ fn walk(
             | "is_neighbor_of"
             | "is_coastal"
             | "state"
+            | "is_capital"
+            | "is_on_continent"
             | "owns_state"
             | "controls_state"
             | "is_owned_by"
@@ -105,6 +107,9 @@ fn walk(
             "has_decision" | "has_active_mission" => {}
             "capital_scope" => walk(e.block().unwrap_or(&[]), cat, out, depth + 1, budget),
             k if k.starts_with("any_") && e.block().is_some() => {
+                walk(e.block().unwrap(), cat, out, depth + 1, budget)
+            }
+            k if k.starts_with("event_target:") && e.block().is_some() => {
                 walk(e.block().unwrap(), cat, out, depth + 1, budget)
             }
             k if e.block().is_some()
@@ -305,6 +310,7 @@ pub(crate) fn effect_conditions(
             .contains(&e.key.as_str())
                 || e.key.parse::<u32>().is_ok()
                 || e.key.len() == 3
+                || (e.key.starts_with("event_target:") && e.block().is_some())
             {
                 effect_conditions(b, cat, out, seen, depth + 1);
             } else if e.key == "random_list" {
