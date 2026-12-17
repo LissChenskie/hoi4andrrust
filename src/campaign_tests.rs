@@ -1712,6 +1712,23 @@ fn post_annex_callback_failure_is_saved_and_not_repeated() {
 }
 
 #[test]
+fn has_government_is_false_when_ruling_ideology_unknown() {
+    let s = fixture();
+    let cat = ResearchCatalogue::default();
+    // Country "A" in the fixture has no ruling ideology; the predicate must
+    // evaluate to false instead of failing the whole script.
+    let v = s
+        .campaign_conditions(
+            &Context::country("A"),
+            &parse_pdx("has_government=fascism").unwrap(),
+            &cat,
+            &Default::default(),
+        )
+        .unwrap();
+    assert!(!v);
+}
+
+#[test]
 fn event_target_scope_is_saved_and_resolved() {
     let mut s = fixture();
     let cat = ResearchCatalogue::default();

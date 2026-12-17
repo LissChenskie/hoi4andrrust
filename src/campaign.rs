@@ -985,9 +985,13 @@ impl<'a> Journal<'a> {
                         .research(&t)
                         .context
                         .ideology
-                        .clone()
-                        .ok_or("Ruling ideology unknown")?;
-                    ideology == self.token_name(atom(e)?, c)?
+                        .clone();
+                    // Without a ruling ideology the government cannot match;
+                    // degrade to false instead of failing the whole script.
+                    match ideology {
+                        Some(ideology) => ideology == self.token_name(atom(e)?, c)?,
+                        None => false,
+                    }
                 }
                 "has_decision" | "has_active_mission" => {
                     let t = self.tag(c)?;
