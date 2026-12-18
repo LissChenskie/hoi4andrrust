@@ -414,7 +414,12 @@ fn predicate(e: &Entry, c: &CountryResearch, d: u8, overlay: EvalContext<'_>) ->
         "date" => compare(date?, &e.operator, parse_date(raw?)?),
         "has_game_rule" => {
             let rule = atom(nested, "rule")?;
-            Some(ctx.rules.get(rule)?.as_str() == atom(nested, "option")?)
+            // A rule that is not loaded cannot have the queried option;
+            // degrade to false instead of failing the whole script evaluation.
+            match ctx.rules.get(rule) {
+                Some(v) => Some(v.as_str() == atom(nested, "option")?),
+                None => Some(false),
+            }
         }
         "check_variable" => {
             let key = atom(nested, "var")?;

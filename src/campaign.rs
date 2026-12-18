@@ -1019,13 +1019,12 @@ impl<'a> Journal<'a> {
                 }
                 "has_focus_tree" => {
                     let t = self.tag(c)?;
-                    self.state
-                        .focuses
-                        .selected
-                        .get(&t)
-                        .ok_or("Focus tree not initialized")?
-                        .as_str()
-                        == atom(e)?
+                    match self.state.focuses.selected.get(&t) {
+                        Some(id) => id.as_str() == atom(e)?,
+                        // Without a selected tree for the country the
+                        // predicate is simply false.
+                        None => false,
+                    }
                 }
                 "focus_progress" => {
                     let mut seen = BTreeSet::new();
@@ -1124,6 +1123,35 @@ impl<'a> Journal<'a> {
                         }
                     };
                     self.s.peace.subjects.get(&t) == Some(&other)
+                }
+                "is_subject" => {
+                    let t = self.tag(c)?;
+                    let yes = self.s.peace.subjects.get(&t).is_some();
+                    match atom(e)? {
+                        "yes" => yes,
+                        "no" => !yes,
+                        _ => return Err("Invalid is_subject".into()),
+                    }
+                }
+                "TAG" => {
+                    let t = self.tag(c)?;
+                    let other = self.country_arg(atom(e)?, c)?;
+                    t == other
+                }
+                // Character-roster predicates. The importer currently keeps
+                // character definitions as commander data only, so these
+                // predicates cannot be answered truthfully; they degrade to
+                // false (the same policy as has_government/has_game_rule for
+                // missing data) instead of failing the whole script.
+                "has_country_leader" | "has_country_leader_with_trait" | "has_character" => {
+                    false
+                }
+                "is_country_leader" => {
+                    match atom(e)? {
+                        "yes" => false,
+                        "no" => true,
+                        _ => return Err("Invalid is_country_leader".into()),
+                    }
                 }
                 "num_subjects" => {
                     let t = self.tag(c)?;

@@ -519,10 +519,12 @@ impl Journal<'_> {
             return Err("Temporary old_ideology_token is unavailable".into());
         }
         let (tag, key) = if let Some((scope, key)) = key.split_once('.') {
-            let Scope::Country(t) = self.scope(scope, c)? else {
-                return Err("Token variable requires country scope".into());
-            };
-            (t, key)
+            // An unknown scope (e.g. `ETH.host_nation` when ETH is not a
+            // known country scope) is simply an unresolvable token.
+            match self.scope(scope, c) {
+                Ok(Scope::Country(t)) => (t, key),
+                _ => return Ok(None),
+            }
         } else {
             match &c.scope {
                 Scope::Country(t) => (t.clone(), key),
@@ -574,8 +576,22 @@ impl Journal<'_> {
                 _ => Err("Tokens only support equality comparisons".into()),
             };
         }
-        let a = self.num(var, c)?;
-        let b = self.num(value, c)?;
+        // An unresolvable variable name (e.g. `ETH.host_nation` with no such
+        // scope/variable) is simply "not equal", not an evaluation error.
+        let a = match var.parse::<f64>() {
+            Ok(n) => n,
+            Err(_) => match self.num(var, c) {
+                Ok(n) => n,
+                Err(_) => return Ok(false),
+            },
+        };
+        let b = match value.parse::<f64>() {
+            Ok(n) => n,
+            Err(_) => match self.num(value, c) {
+                Ok(n) => n,
+                Err(_) => return Ok(false),
+            },
+        };
         match op {
             "greater_than" | ">" => Ok(a > b),
             "greater_than_or_equals" | ">=" => Ok(a >= b),

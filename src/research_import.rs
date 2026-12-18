@@ -183,6 +183,7 @@ pub fn profile_context(root: &Path) -> ResearchContext {
     let mut ctx = ResearchContext::default();
     let install = installation(root);
     ctx.base_game_dlcs = base_game_dlcs(&install);
+    ctx.rules = load_game_rules(root);
     if root.join("research-import.json").is_file() {
         ctx.dlcs = install.enabled_dlcs.into_iter().collect();
         ctx.dlc_selection_unverified = !install.dlc_selection_verified;
@@ -194,6 +195,65 @@ pub fn profile_context(root: &Path) -> ResearchContext {
     }
     ctx.dlcs.extend(ctx.base_game_dlcs.iter().cloned());
     ctx
+}
+/// Game rules live in `common/game_rules/*.txt` as `RULE_ID = { ... default = { name = OPTION } ... }`.
+/// The country research context stores rule id -> current option name, which is what
+/// the `has_game_rule = { rule = RULE option = OPTION }` predicate compares against.
+pub fn load_game_rules(root: &Path) -> BTreeMap<String, String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, BTreeMap<String, String>>>> =
+        std::sync::OnceLock::new();
+    let key = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if let Some(cached) = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&key).cloned())
+    {
+        return cached;
+    }
+    let mut rules = BTreeMap::new();
+    let dir = root.join("common").join("game_rules");
+    let Ok(files) = fs::read_dir(&dir) else {
+        return rules;
+    };
+    for file in files.flatten() {
+        let path = file.path();
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("txt") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(entries) = parse_pdx(&text) else {
+            continue;
+        };
+        for e in &entries {
+            let Some(b) = e.block() else {
+                continue;
+            };
+            let mut current = None;
+            for sub in b {
+                if sub.key == "default" {
+                    if let Some(db) = sub.block() {
+                        for s in db {
+                            if s.key == "name" {
+                                if let Some(v) = s.atom() {
+                                    current = Some(v.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(v) = current {
+                rules.insert(e.key.clone(), v);
+            }
+        }
+    }
+    if let Ok(mut c) = CACHE.get_or_init(Default::default).lock() {
+        c.insert(key, rules.clone());
+    }
+    rules
 }
 pub fn effective_files(
     root: &Path,
@@ -1524,6 +1584,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn game_rules_are_loaded_into_country_context() {
+        let f = Fixture::new();
+        f.put(
+            "common/game_rules/a.txt",
+            "test_rule = { name = \"TEST RULE\" required_dlc = \"Test\" group = \"G\" default = { name = DEFAULT text = \"X\" } option = { name = HISTORICAL text = \"Y\" } }",
+        );
+        let rules = load_game_rules(&f.0);
+        assert_eq!(rules.get("test_rule").map(String::as_str), Some("DEFAULT"));
+    }
+    #[test]
+    fn real_game_rules_parse() {
+        let rules = load_game_rules(Path::new("data/hoi4"));
+        assert!(
+            rules.len() > 50,
+            "expected many game rules, got {}",
+            rules.len()
+        );
+        assert_eq!(
+            rules.get("TUR_ai_behavior").map(String::as_str),
+            Some("DEFAULT")
+        );
     }
     #[test]
     fn decisions_missions_categories_and_additive_hooks_survive_cache() {

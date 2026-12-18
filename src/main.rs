@@ -3639,7 +3639,11 @@ async fn game_main() {
                         if let Err(e) =
                             session.refresh_focus_layout(&tag, &research_catalogue, &research_rules)
                         {
-                            session.campaign.focuses.failures.insert(tag, e);
+                            session
+                                .campaign
+                                .focuses
+                                .failures
+                                .insert(tag, e);
                         }
                     }
                 }

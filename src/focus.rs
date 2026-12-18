@@ -247,10 +247,16 @@ impl GameSession {
                 &mut BTreeSet::new(),
             )?;
         }
+        // Record the selected tree before resolving positions: focus sources
+        // may query `has_focus_tree` for the same country.
+        let id = tree.id.clone();
+        self.campaign
+            .focuses
+            .selected
+            .insert(tag.into(), id.clone());
         let positions = hoi4_mobile::focus_data::positions(tree, &cat.scripts, |b| {
             self.campaign_conditions(&Context::country(tag), b, cat, rules)
         })?;
-        let id = tree.id.clone();
         self.campaign
             .focuses
             .positions
@@ -261,8 +267,7 @@ impl GameSession {
         self.campaign
             .focuses
             .layout_trees
-            .insert(tag.into(), id.clone());
-        self.campaign.focuses.selected.insert(tag.into(), id);
+            .insert(tag.into(), id);
         Ok(())
     }
     fn source<'a>(
@@ -1835,5 +1840,110 @@ pub(crate) mod tests {
             s.campaign.focuses.active.get("A").map(|f| f.id.as_str()),
             Some("first")
         );
+    }
+    /// Diagnostics only: import the real HOI4 data set and report every focus
+    /// layout failure, not just the first one the UI happens to display.
+    #[test]
+    #[ignore]
+    fn real_data_focus_layout_errors() {
+        use crate::game::GameDate;
+        use hoi4_mobile::research_import::ResearchDataset;
+        use std::path::Path;
+        let root = Path::new("data/hoi4");
+        let data = ResearchDataset::load(root, true).unwrap();
+        let tags: Vec<String> = data.histories.keys().cloned().collect();
+        let mut province_to_state = std::collections::HashMap::new();
+        let mut owners = std::collections::HashMap::new();
+        let mut economy = std::collections::HashMap::new();
+        for (i, tag) in tags.iter().enumerate() {
+            let id = i as u32 + 1;
+            province_to_state.insert(id * 10 + 1, id);
+            owners.insert(id, tag.clone());
+            economy.insert(
+                id,
+                crate::state::StateEconomy {
+                    civilian_factories: 6,
+                    military_factories: 2,
+                    ..Default::default()
+                },
+            );
+        }
+        let world = crate::world::World::from_map_data(
+            &province_to_state,
+            &owners,
+            &std::collections::HashMap::new(),
+            &economy,
+            &std::collections::HashMap::new(),
+        );
+        let mut s = GameSession::new(world);
+        s.clock.date = GameDate::START;
+        s.initialize_research_dataset(&data, root);
+        s.initialize_campaign_dynamic_history(&data.registry, &data.rules);
+        let cat = &data.registry;
+        let rules = &data.rules;
+        let mut by_error: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for tag in &tags {
+            if let Err(e) = s.refresh_focus_layout(tag, cat, rules) {
+                by_error
+                    .entry(e.chars().take(200).collect())
+                    .or_default()
+                    .push(tag.to_string());
+            }
+        }
+        let total: usize = by_error.values().map(Vec::len).sum();
+        println!(
+            "focus layout: {} countries ok, {} failed",
+            tags.len() - total,
+            total
+        );
+        let mut errors: Vec<_> = by_error.into_iter().collect();
+        errors.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        for (e, tags) in errors.iter().take(40) {
+            let list = if tags.len() <= 20 {
+                format!("{tags:?}")
+            } else {
+                format!("{:?}…", &tags[..20])
+            };
+            println!("{:4} countries: {} {}", tags.len(), e, list);
+        }
+        for tag in ["GER", "SOV", "USA"] {
+            let Some(tree) = s.focus_tree(tag, cat, rules).ok() else {
+                println!("{tag}: no tree");
+                continue;
+            };
+            let tree_len = tree.focuses.len();
+            let pos_len = s
+                .campaign
+                .focuses
+                .positions
+                .get(tag)
+                .map_or(0, BTreeMap::len);
+            let hidden = s
+                .campaign
+                .focuses
+                .layouts
+                .get(tag)
+                .map_or(0, |m| m.values().filter(|v| **v == false).count());
+            let mut visible = 0usize;
+            let mut first_failures = Vec::new();
+            for id in &tree.focuses {
+                let Some(src) = cat.scripts.sources.get(&format!("focus:{id}")) else {
+                    continue;
+                };
+                let ok = match pdx::block(&src.raw, "visible") {
+                    Some(b) => s.campaign_conditions(&crate::campaign::Context::country(tag), b, cat, rules),
+                    None => Ok(true),
+                };
+                match ok {
+                    Ok(true) => visible += 1,
+                    Ok(false) => {}
+                    Err(e) if first_failures.len() < 3 => first_failures.push(format!("{id}: {e}")),
+                    Err(_) => {}
+                }
+            }
+            println!(
+                "{tag}: tree={tree_len} positions={pos_len} hidden_by_layout={hidden} visible={visible} failures={first_failures:?}"
+            );
+        }
     }
 }

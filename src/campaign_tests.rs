@@ -1729,6 +1729,86 @@ fn has_government_is_false_when_ruling_ideology_unknown() {
 }
 
 #[test]
+fn has_game_rule_compares_loaded_option_and_degrades_to_false() {
+    let mut s = fixture();
+    let cat = ResearchCatalogue::default();
+    s.research
+        .country_mut("A", 0, &Default::default())
+        .context
+        .rules
+        .insert("test_rule".into(), "DEFAULT".into());
+    let eval = |src: &str| {
+        s.campaign_conditions(
+            &Context::country("A"),
+            &parse_pdx(src).unwrap(),
+            &cat,
+            &Default::default(),
+        )
+    };
+    assert!(eval("has_game_rule={rule=test_rule option=DEFAULT}").unwrap());
+    assert!(!eval("has_game_rule={rule=test_rule option=HISTORICAL}").unwrap());
+    assert!(!eval("has_game_rule={rule=missing_rule option=DEFAULT}").unwrap());
+}
+
+#[test]
+fn tag_and_is_subject_predicates_resolve() {
+    let s = fixture();
+    let cat = ResearchCatalogue::default();
+    let eval = |src: &str| {
+        s.campaign_conditions(
+            &Context::country("A"),
+            &parse_pdx(src).unwrap(),
+            &cat,
+            &Default::default(),
+        )
+    };
+    assert!(eval("TAG = A").unwrap());
+    assert!(!eval("TAG = B").unwrap());
+    // Country "A" in the fixture is not a subject.
+    assert!(eval("is_subject = no").unwrap());
+    assert!(!eval("is_subject = yes").unwrap());
+}
+
+#[test]
+fn character_roster_predicates_degrade_to_false() {
+    let s = fixture();
+    let cat = ResearchCatalogue::default();
+    let eval = |src: &str| {
+        s.campaign_conditions(
+            &Context::country("A"),
+            &parse_pdx(src).unwrap(),
+            &cat,
+            &Default::default(),
+        )
+    };
+    // The character roster is not imported, so these predicates degrade to
+    // false instead of failing the whole script evaluation.
+    assert!(!eval("has_character = A_someone").unwrap());
+    assert!(!eval("has_country_leader_with_trait = A_someone").unwrap());
+    assert!(!eval("is_country_leader = yes").unwrap());
+    assert!(eval("is_country_leader = no").unwrap());
+    assert!(
+        !eval("has_country_leader = { ruling_only = yes character = A_someone }")
+            .unwrap()
+    );
+}
+
+#[test]
+fn check_variable_with_unknown_scoped_variable_is_false() {
+    let s = fixture();
+    let cat = ResearchCatalogue::default();
+    let v = s
+        .campaign_conditions(
+            &Context::country("A"),
+            &parse_pdx("check_variable = { ETH.host_nation = ENG }").unwrap(),
+            &cat,
+            &Default::default(),
+        )
+        .unwrap();
+    assert!(!v);
+}
+
+#[test]
 fn event_target_scope_is_saved_and_resolved() {
     let mut s = fixture();
     let cat = ResearchCatalogue::default();
