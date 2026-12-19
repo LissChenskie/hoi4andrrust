@@ -634,6 +634,31 @@ pub fn preflight(b: &[Entry], cat: &ResearchCatalogue) -> Result<(), String> {
                     "add_popularity" => fields(e, &["ideology", "popularity"]),
                     "set_technology" | "add_tech_bonus" | "add_research_slot"
                     | "set_research_slots" => Ok(()),
+                    "set_demilitarized_zone" => {
+                        match atom(e)? {
+                            "yes" | "no" => {}
+                            _ => return Err("set_demilitarized_zone requires yes/no".into()),
+                        }
+                        Ok(())
+                    }
+                    "set_capital" => {
+                        let b = body(e)?;
+                        field(b, "state")?;
+                        Ok(())
+                    }
+                    // Civil war creation is not simulated yet; accept the
+                    // effect so containing scripts preflight.
+                    "start_civil_war" => Ok(()),
+                    "add_named_threat" => {
+                        let b = body(e)?;
+                        let threat = field(b, "threat")?;
+                        let v = threat.parse::<f64>().map_err(|_| "Invalid threat value".to_string())?;
+                        if !v.is_finite() {
+                            return Err("Invalid threat value".into());
+                        }
+                        let _ = field(b, "name")?;
+                        Ok(())
+                    }
                     k if cat.scripts.effects.contains_key(k) => {
                         if seen.insert(format!("effect:{k}:{:?}", e.value)) {
                             walk(

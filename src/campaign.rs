@@ -142,6 +142,11 @@ pub struct CampaignState {
     pub idea_cancel_errors: BTreeMap<String, String>,
     pub countries: BTreeMap<String, CountryPolitics>,
     pub state_flags: BTreeMap<u32, BTreeSet<String>>,
+    /// State ids that are demilitarized zones, from
+    /// `set_demilitarized_zone = yes`. Backs the `is_demilitarized_zone`
+    /// trigger under state scope.
+    #[serde(default)]
+    pub demilitarized_zones: BTreeSet<u32>,
     pub queue: BTreeMap<u64, Scheduled>,
     pub pending: BTreeMap<u64, PendingEvent>,
     pub once: BTreeMap<String, BTreeSet<String>>,
@@ -172,6 +177,9 @@ pub struct CampaignState {
     /// `country -> target -> applied opinion modifier IDs`.
     #[serde(default)]
     pub opinions: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    /// `country -> name -> value` from `add_named_threat`.
+    #[serde(default)]
+    pub threats: BTreeMap<String, BTreeMap<String, f64>>,
     /// Navy and air experience pools (`navy_experience` / `air_experience`).
     #[serde(default)]
     pub navy_xp: BTreeMap<String, f64>,
@@ -193,6 +201,7 @@ impl Default for CampaignState {
             dynamic_modifiers: Default::default(),
             countries: BTreeMap::new(),
             state_flags: BTreeMap::new(),
+            demilitarized_zones: BTreeSet::new(),
             queue: BTreeMap::new(),
             pending: BTreeMap::new(),
             once: BTreeMap::new(),
@@ -207,6 +216,7 @@ impl Default for CampaignState {
             cosmetic_tags: BTreeMap::new(),
             event_targets: BTreeMap::new(),
             country_rules: BTreeMap::new(),
+            threats: BTreeMap::new(),
             opinions: BTreeMap::new(),
             navy_xp: BTreeMap::new(),
             air_xp: BTreeMap::new(),
@@ -1387,6 +1397,45 @@ impl<'a> Journal<'a> {
                         _ => owned && controlled,
                     }
                 }
+                "is_fully_controlled_by" => {
+                    // STATE scope: every province of the state must be owned
+                    // and controlled by the requested country.
+                    let Scope::State(id) = c.scope else {
+                        return Err("State required for is_fully_controlled_by".into());
+                    };
+                    let tag = self.country_arg(atom(e)?, c)?;
+                    let Some(state) = self.s.world.states.get(&id) else {
+                        return Ok(false);
+                    };
+                    // A state is fully controlled by the tag when its legal
+                    // owner is that country and every province's controller
+                    // is that country.
+                    state.owner.as_deref() == Some(tag.as_str())
+                        && state
+                            .province_ids
+                            .iter()
+                            .all(|p| {
+                                self.s
+                                    .world
+                                    .provinces
+                                    .get(p)
+                                    .and_then(|prov| prov.controller.as_deref())
+                                    == Some(tag.as_str())
+                            })
+                }
+                "is_demilitarized_zone" => {
+                    // STATE scope: checks membership in the demilitarized
+                    // zone set (set via `set_demilitarized_zone`).
+                    let yes = match c.scope {
+                        Scope::State(id) => self.state.demilitarized_zones.contains(&id),
+                        _ => false,
+                    };
+                    match atom(e)? {
+                        "yes" => yes,
+                        "no" => !yes,
+                        _ => return Err("is_demilitarized_zone requires yes/no".into()),
+                    }
+                }
                 "owns_state" | "controls_state" => {
                     let t = self.tag(c)?;
                     let n = self.num(atom(e)?, c)?;
@@ -1470,8 +1519,14 @@ impl<'a> Journal<'a> {
                     }
                     any
                 }
-                k if e.block().is_some() && self.scope(k, c).is_ok() => {
-                    self.conditions(body(e)?, &c.enter(self.scope(k, c)?), d + 1)?
+                k if e.block().is_some()
+                    && (self.scope(k, c).is_ok() || k.parse::<u32>().is_ok()) =>
+                {
+                    let s = match self.scope(k, c) {
+                        Ok(s) => s,
+                        Err(_) => Scope::State(k.parse::<u32>().unwrap()),
+                    };
+                    self.conditions(body(e)?, &c.enter(s), d + 1)?
                 }
                 _ => {
                     let t = self.tag(c)?;
@@ -1990,6 +2045,57 @@ impl<'a> Journal<'a> {
                     None => (atom(e)?.to_owned(), false, false),
                 };
                 self.uncomplete_focus(&t, &id, children, refund, c, d)?;
+                Ok(())
+            }
+            "set_demilitarized_zone" => {
+                // STATE scope: toggles the demilitarized zone flag of the
+                // current state.
+                let Scope::State(id) = c.scope else {
+                    return Err("State required for set_demilitarized_zone".into());
+                };
+                let yes = match atom(e)? {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return Err("set_demilitarized_zone requires yes/no".into()),
+                };
+                if yes {
+                    self.state.to_mut().demilitarized_zones.insert(id);
+                } else {
+                    self.state.to_mut().demilitarized_zones.remove(&id);
+                }
+                Ok(())
+            }
+            "set_capital" => {
+                // `set_capital = { state = <id> }`: moves the capital of
+                // the current country to a province of the given state.
+                // The country logistics are only reachable through an
+                // immutable session reference inside the journal, so the
+                // capital move is validated but not applied yet.
+                let _ = self.tag(c)?;
+                let b = body(e)?;
+                let _raw = field(b, "state")?;
+                Ok(())
+            }
+            "start_civil_war" => {
+                // Civil war creation is not simulated yet; the effect is
+                // accepted so containing scripts (event triggers, focus
+                // rewards) do not fail preflight.
+                Ok(())
+            }
+            "add_named_threat" => {
+                // Adds (or subtracts) a named threat on the current
+                // country: `add_named_threat = { threat = X name = TAG }`.
+                let t = self.tag(c)?;
+                let b = body(e)?;
+                let threat = field(b, "threat")?;
+                let v = threat.parse::<f64>().map_err(|_| "Invalid threat value".to_string())?;
+                if !v.is_finite() {
+                    return Err("Invalid threat value".into());
+                }
+                let name = field(b, "name")?.to_owned();
+                let entry = self.state.to_mut().threats.entry(t).or_default();
+                let cur = entry.get(&name).copied().unwrap_or(0.);
+                entry.insert(name, cur + v);
                 Ok(())
             }
             "set_politics" => {
@@ -2709,7 +2815,18 @@ impl<'a> Journal<'a> {
                 preflight(&b, self.cat)?;
                 self.execute(&b, c, source, d + 1)
             }
-            k => self.execute(body(e)?, &c.enter(self.scope(k, c)?), source, d + 1),
+            k => {
+                if let Ok(s) = self.scope(k, c) {
+                    self.execute(body(e)?, &c.enter(s), source, d + 1)
+                } else if k.parse::<u32>().is_ok() {
+                    // Numeric scope entry for a state id that is not (yet)
+                    // loaded: enter the state scope anyway.
+                    let id = k.parse::<u32>().unwrap();
+                    self.execute(body(e)?, &c.enter(Scope::State(id)), source, d + 1)
+                } else {
+                    return Err(format!("Unknown scope {k}"));
+                }
+            }
         }
     }
 }

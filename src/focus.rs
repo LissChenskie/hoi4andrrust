@@ -1945,5 +1945,70 @@ pub(crate) mod tests {
                 "{tag}: tree={tree_len} positions={pos_len} hidden_by_layout={hidden} visible={visible} failures={first_failures:?}"
             );
         }
+        // Availability and begin diagnostics: per-country counts of foci
+        // that are not blocked, top block reasons, and a begin attempt on
+        // the first available focus of the first country that has any.
+        for tag in ["GER", "SOV", "USA", "FRA", "SWE", "TUR"] {
+            let ids: Vec<String> = s
+                .focus_tree(tag, cat, rules)
+                .unwrap()
+                .focuses
+                .iter()
+                .cloned()
+                .collect();
+            let mut avail: Vec<String> = Vec::new();
+            let mut reasons: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for id in &ids {
+                match s.focus_blocked_reason(tag, id, cat, rules) {
+                    Ok(()) => {
+                        let src = cat
+                            .scripts
+                            .sources
+                            .get(&format!("focus:{id}"))
+                            .unwrap();
+                        if !s.bypass_condition(tag, src, cat, rules).unwrap_or(false) {
+                            avail.push(id.clone());
+                        }
+                    }
+                    Err(e) => {
+                        *reasons.entry(e.chars().take(120).collect()).or_insert(0) += 1;
+                    }
+                }
+            }
+            println!("{tag}: available={} of {}", avail.len(), ids.len());
+            for (r, n) in reasons.iter().take(5) {
+                println!("{tag}: blocked {n}x: {r}");
+            }
+            if let Some(id) = avail.first() {
+                match s.begin_focus(tag, id, cat, rules) {
+                    Ok(()) => println!("{tag}: begin {id} ok"),
+                    Err(e) => println!("{tag}: begin {id} failed: {e}"),
+                }
+                println!(
+                    "{tag}: active={:?}",
+                    s.campaign
+                        .focuses
+                        .active
+                        .get(tag)
+                        .map(|a| a.id.clone())
+                );
+            }
+        }
+        // Status of the two foci the user asked about for GER.
+        for id in ["GER_remilitarize_the_rhineland", "GER_oppose_hitler_ww"] {
+            let res = s.focus_blocked_reason("GER", id, cat, rules);
+            match res {
+                Ok(()) => println!("GER {id}: not blocked"),
+                Err(e) => println!("GER {id}: blocked: {e}"),
+            }
+            if let Some(src) = cat.scripts.sources.get(&format!("focus:{id}")) {
+                match s.bypass_condition("GER", src, cat, rules) {
+                    Ok(true) => println!("GER {id}: bypass=true"),
+                    Ok(false) => println!("GER {id}: bypass=false"),
+                    Err(e) => println!("GER {id}: bypass=Err: {}", e),
+                }
+            }
+        }
     }
 }
