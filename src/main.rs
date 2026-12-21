@@ -15,6 +15,7 @@ mod combat_modifiers;
 mod combat_rules;
 mod command;
 mod command_abilities;
+mod command_bar;
 mod construction;
 mod construction_map;
 mod construction_ui;

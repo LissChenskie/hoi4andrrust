@@ -260,7 +260,7 @@ pub fn interactive_bounds(view: &ArmyView) -> Option<Rect> {
             0.0,
             crate::ui_layout::Layout::current().top,
             310.0f32.min(screen_width() - 10.0),
-            164.0,
+            210.0,
         ));
     }
     if view.open {
@@ -346,7 +346,7 @@ pub fn draw_selection(world: &World, tag: Option<&str>, w: &mut Warfare, view: &
         return;
     };
     if view.touch_ui || screen_width() < 760.0 || screen_height() < 600.0 {
-        crate::mobile_army_ui::selection(w, view, a);
+        crate::mobile_army_ui::selection(world, tag, w, view, a);
         return;
     }
     ui::panel(a.x, a.y, a.w, a.h);
@@ -458,7 +458,7 @@ pub fn draw_selection(world: &World, tag: Option<&str>, w: &mut Warfare, view: &
         }
         return;
     }
-    let list = Rect::new(x, a.y + 151.0, width, (a.h - 286.0).max(45.0));
+    let list = Rect::new(x, a.y + 151.0, width, (a.h - 320.0).max(45.0));
     let ids: Vec<_> = view.selected.iter().copied().collect();
     let rows = (list.h / 48.0).max(1.0) as usize;
     let max = ids.len().saturating_sub(rows);
@@ -539,55 +539,27 @@ pub fn draw_selection(world: &World, tag: Option<&str>, w: &mut Warfare, view: &
             view.selected.insert(*id);
         }
     }
-    label(&view.notice, x, a.bottom() - 122.0, width, 10.0, ui::GOLD);
+    // HOI4 puts the unit list above a single compact order strip. Keep the
+    // same vertical order on desktop so muscle memory transfers to mobile.
+    crate::command_bar::draw(
+        world,
+        tag,
+        w,
+        view,
+        Rect::new(x, a.bottom() - 165.0, width, 125.0),
+        None,
+    );
+    label(
+        &view.notice,
+        x,
+        a.bottom() - 35.0,
+        width - 130.0,
+        11.0,
+        ui::GOLD,
+    );
     if ui::small_button(
-        "+ Выделение",
-        Rect::new(x, a.bottom() - 112.0, (width - 5.0) / 2.0, 27.0),
-        view.touch_add,
-    ) {
-        view.touch_add = !view.touch_add;
-    }
-    if ui::small_button(
-        "Рамка",
-        Rect::new(
-            x + (width + 5.0) / 2.0,
-            a.bottom() - 112.0,
-            (width - 5.0) / 2.0,
-            27.0,
-        ),
-        view.touch_box,
-    ) {
-        view.touch_box = !view.touch_box;
-    }
-    if ui::small_button(
-        "Стоп · H",
-        Rect::new(x, a.bottom() - 76.0, 95.0, 29.0),
-        false,
-    ) {
-        view.notice = crate::army_controls::stop_selection(w, world, tag, &view.selected).message();
-    }
-    if ui::small_button(
-        "Переброска",
-        Rect::new(x + 101.0, a.bottom() - 76.0, (width - 104.0) / 2.0, 29.0),
-        view.strategic,
-    ) {
-        view.strategic = !view.strategic;
-    }
-    if ui::small_button(
-        "Поддержка",
-        Rect::new(
-            x + 101.0 + (width - 104.0) / 2.0 + 3.0,
-            a.bottom() - 76.0,
-            (width - 104.0) / 2.0,
-            29.0,
-        ),
-        view.support_attack,
-    ) {
-        view.support_attack = !view.support_attack;
-    }
-    if ui::small_button(
-        "Управление дивизиями",
-        Rect::new(x, a.bottom() - 39.0, width, 29.0),
+        "Подробнее",
+        Rect::new(a.right() - 124.0, a.bottom() - 39.0, 118.0, 29.0),
         false,
     ) {
         view.open = true;
@@ -830,39 +802,49 @@ pub fn draw(
                 let r = Rect::new(x, y + row as f32 * 55.0, width, 51.0);
                 let active = view.selected.contains(id);
                 ui::row_bg(r, active, row % 2 == 0);
+                // Original HOI4 division counter on the left of every row.
+                let icon = Rect::new(r.x + 3.0, r.y + 3.0, 29.0, 29.0);
+                let template_icon = w
+                    .countries
+                    .get(tag)
+                    .and_then(|c| c.templates.get(&d.template))
+                    .map(|t| t.icon.as_str())
+                    .unwrap_or("");
+                crate::division_icons::draw_template(template_icon, icon);
+                let tx = r.x + 36.0;
+                let tw = (r.w - 41.0).max(1.0);
                 label(
                     &format!("{}  #{}  {}  P{}", d.name, id, order(&d.order), d.province),
-                    r.x + 5.0,
-                    r.y + 15.0,
-                    r.w - 10.0,
+                    tx,
+                    r.y + 4.0,
+                    tw,
                     12.0,
                     ui::TEXT,
                 );
                 ui::progress_bar(
-                    Rect::new(r.x + 5.0, r.y + 21.0, (r.w - 15.0) / 2.0, 7.0),
+                    Rect::new(tx, r.y + 20.0, (tw - 4.0) / 2.0, 7.0),
                     d.strength() as f32,
                 );
                 ui::progress_bar(
                     Rect::new(
-                        r.x + 10.0 + (r.w - 15.0) / 2.0,
-                        r.y + 21.0,
-                        (r.w - 15.0) / 2.0,
+                        tx + (tw - 4.0) / 2.0 + 4.0,
+                        r.y + 20.0,
+                        (tw - 4.0) / 2.0,
                         7.0,
                     ),
                     (d.organization / d.derived.stats.organization.max(1.0)) as f32,
                 );
                 label(
                     &format!(
-                        "HP {:.1}/{:.1}  ORG {:.1}  supply {:.0}%  delay {}h",
+                        "HP {:.0}/{:.0}  ORG {:.0}  supply {:.0}%",
                         d.hp,
                         d.derived.stats.hp,
                         d.organization,
-                        d.supply_fraction * 100.0,
-                        d.attack_delay
+                        d.supply_fraction * 100.0
                     ),
-                    r.x + 5.0,
-                    r.y + 44.0,
-                    r.w - 10.0,
+                    tx,
+                    r.y + 32.0,
+                    tw,
                     10.0,
                     ui::MUTED,
                 );

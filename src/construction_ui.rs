@@ -56,6 +56,20 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::new(x, y, w.max(1.0), h.max(1.0))
 }
 
+/// Key of the locally imported HOI4 building icon for this construction type.
+fn building_icon_key(building: BuildingType) -> &'static str {
+    match building {
+        BuildingType::CivilianFactory => "civilian",
+        BuildingType::MilitaryFactory => "military",
+        BuildingType::Dockyard => "dockyard",
+        BuildingType::Infrastructure => "infrastructure",
+        BuildingType::SyntheticRefinery => "refinery",
+        BuildingType::FuelSilo => "silo",
+        BuildingType::RocketSite => "rocket",
+        BuildingType::NuclearReactor => "reactor",
+    }
+}
+
 fn building_tile(building: BuildingType, cell: Rect, selected: bool, narrow: bool) -> bool {
     let hovered = ui::inside(cell);
     let bg = if selected {
@@ -93,6 +107,12 @@ fn building_tile(building: BuildingType, cell: Rect, selected: bool, narrow: boo
         };
     let iy = cell.y + if narrow { 7.0 } else { 5.0 };
     let cx = ix + icon_size * 0.5;
+    // Prefer the original HOI4 building art; the silhouettes below remain a
+    // readable fallback when the user has not imported local previews.
+    if !crate::hoi_assets::construction_icon(
+        building_icon_key(building),
+        Rect::new(ix, iy, icon_size, icon_size),
+    ) {
     // Distinct original silhouettes that remain readable on 360px screens.
     match building {
         BuildingType::Infrastructure => {
@@ -176,6 +196,7 @@ fn building_tile(building: BuildingType, cell: Rect, selected: bool, narrow: boo
             draw_rectangle(ix + 14.0, iy + 17.0, 3.0, 4.0, bg);
         }
     }
+    }
     let size = if narrow { 10.0 } else { 11.0 };
     let text_x = if narrow { cell.x + 30.0 } else { cell.x + 7.0 };
     draw_ui_text(
@@ -194,6 +215,12 @@ fn building_tile(building: BuildingType, cell: Rect, selected: bool, narrow: boo
 
 /// Small original factory pictogram for each national construction line.
 fn draw_queue_icon(building: BuildingType, x: f32, y: f32, size: f32) {
+    if crate::hoi_assets::construction_icon(
+        building_icon_key(building),
+        Rect::new(x, y, size, size),
+    ) {
+        return;
+    }
     let color = match building {
         BuildingType::CivilianFactory => Color::new(0.87, 0.58, 0.31, 1.0),
         BuildingType::MilitaryFactory => Color::new(0.56, 0.73, 0.43, 1.0),
@@ -279,6 +306,10 @@ pub fn draw(
     let narrow = screen_width() < 760.0;
     ui::panel(area.x, area.y, area.w, area.h);
     ui::header(area.x + 4.0, area.y + 4.0, area.w - 8.0, "СТРОИТЕЛЬСТВО");
+    crate::hoi_assets::construction_icon(
+        "icon",
+        Rect::new(area.x + area.w - 74.0, area.y + 9.0, 22.0, 22.0),
+    );
     if ui::small_button(
         "X",
         rect(area.x + area.w - 41.0, area.y + 7.0, 28.0, 25.0),

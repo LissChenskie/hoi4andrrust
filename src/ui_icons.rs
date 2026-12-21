@@ -35,7 +35,25 @@ pub enum Icon {
     Nuclear,
 }
 
+/// Prefer the original HOI4 icon when the user imported local artwork.
+/// Procedural shapes below remain the offline fallback.
+fn imported(icon: Icon, r: Rect) -> bool {
+    let drawn = match icon {
+        Icon::Army => crate::hoi_assets::command_icon("division", r),
+        Icon::Command => crate::hoi_assets::command_icon("tab", r),
+        Icon::Construction => crate::hoi_assets::construction_icon("icon", r),
+        Icon::Production => crate::hoi_assets::production_icon("civ_factory", r),
+        Icon::Factory => crate::hoi_assets::production_icon("civ_factory", r),
+        Icon::Recruit => crate::hoi_assets::production_icon("infantry", r),
+        _ => false,
+    };
+    drawn
+}
+
 pub fn draw(icon: Icon, r: Rect, color: Color) {
+    if imported(icon, r) {
+        return;
+    }
     let p = |x: f32, y: f32| vec2(r.x + x * r.w, r.y + y * r.h);
     let line = |x: f32, y: f32, a: f32, b: f32| {
         let u = p(x, y);

@@ -13,6 +13,19 @@ pub enum MobilePage {
     Commander(String),
     Trait(String, String),
 }
+impl MobilePage {
+    /// Index of the top tab this page belongs to. Detail pages stay inside
+    /// their parent tab so the strip never loses its active highlight.
+    fn tab(&self) -> usize {
+        match self {
+            Self::Army | Self::Commander(_) | Self::Trait(..) => 0,
+            Self::Armies => 1,
+            Self::Picker(_) => 2,
+            Self::Logistics => 3,
+            Self::Roster => 4,
+        }
+    }
+}
 #[derive(Debug, Default)]
 pub struct MobileView {
     pub page: MobilePage,
@@ -153,9 +166,9 @@ pub fn draw(world: &World, tag: &str, w: &mut Warfare, view: &mut ArmyView, pane
     }
     let body = Rect::new(
         panel.x + 8.,
-        panel.y + 100.,
+        panel.y + 122.,
         panel.w - 16.,
-        (panel.h - 162.).max(1.),
+        (panel.h - 184.).max(1.),
     );
     let tap = tap_frame(&mut m, panel, body);
     ui::panel(panel.x, panel.y, panel.w, panel.h);
@@ -179,10 +192,25 @@ pub fn draw(world: &World, tag: &str, w: &mut Warfare, view: &mut ArmyView, pane
     }
     ui::paragraph(
         &view.notice,
-        Rect::new(panel.x + 8., panel.y + 55., panel.w - 16., 38.),
+        Rect::new(panel.x + 8., panel.y + 51., panel.w - 16., 30.),
         12.,
         ui::GOLD,
     );
+    // HOI4 keeps the main sections as a single tab strip above the content.
+    let tabs = [
+        ("Армия", MobilePage::Army),
+        ("Армии", MobilePage::Armies),
+        ("Кадры", MobilePage::Picker(false)),
+        ("Тыл", MobilePage::Logistics),
+        ("Сводка", MobilePage::Roster),
+    ];
+    let tab_w = (panel.w - 16.) / tabs.len() as f32;
+    for (i, (title, target)) in tabs.iter().enumerate() {
+        let r = Rect::new(panel.x + 8. + i as f32 * tab_w, panel.y + 84., tab_w - 3., 34.);
+        if button(title, r, m.page.tab() == i, tap) {
+            navigate(&mut m, target.clone());
+        }
+    }
     let army = view
         .selected_army
         .filter(|id| w.command.armies.get(id).is_some_and(|a| a.country == tag));
@@ -553,6 +581,37 @@ pub fn draw(world: &World, tag: &str, w: &mut Warfare, view: &mut ArmyView, pane
                             }
                         }
                     } else {
+                        // Commander portrait first, HOI4 keeps it at the top of
+                        // the army inspector so the formation is recognizable.
+                        let header = rows.rect(74.);
+                        if header.bottom() >= body.y && header.y <= body.bottom() {
+                            let pic = Rect::new(header.x + 4., header.y + 3., 52., 66.);
+                            let shown = vm
+                                .commander
+                                .as_ref()
+                                .is_some_and(|c| crate::hoi_assets::portrait(&c.id, pic));
+                            if !shown {
+                                crate::ui_icons::draw(
+                                    crate::ui_icons::Icon::Officer,
+                                    pic,
+                                    ui::MUTED,
+                                );
+                            }
+                            ui::label(
+                                &vm.name,
+                                Rect::new(header.x + 62., header.y + 8., header.w - 66., 24.),
+                                16.,
+                                ui::GOLD,
+                            );
+                            if tap.is_some_and(|p| header.contains(p)) {
+                                navigate(
+                                    &mut m,
+                                    vm.commander.as_ref().map_or(MobilePage::Picker(false), |c| {
+                                        MobilePage::Commander(c.id.clone())
+                                    }),
+                                );
+                            }
+                        }
                         let title = vm
                             .commander
                             .as_ref()
@@ -934,7 +993,13 @@ fn assign(view: &mut ArmyView, w: &mut Warfare, tag: &str, id: Option<&str>, mar
         });
     result(view, r, "Командующий назначен");
 }
-pub fn selection(w: &Warfare, view: &mut ArmyView, panel: Rect) {
+pub fn selection(
+    world: &World,
+    tag: &str,
+    w: &mut Warfare,
+    view: &mut ArmyView,
+    panel: Rect,
+) {
     let mut m = std::mem::take(&mut view.mobile);
     let tap = tap_frame(&mut m, panel, panel);
     ui::panel(panel.x, panel.y, panel.w, panel.h);
@@ -975,54 +1040,22 @@ pub fn selection(w: &Warfare, view: &mut ArmyView, panel: Rect) {
     }
     ui::paragraph(
         if view.touch_move {
-            "Коснитесь провинции. Жест перетаскивания двигает карту."
+            "Коснитесь провинции. Перетаскивание двигает карту."
         } else if view.touch_box {
             "Протяните рамку по карте. Для перемещения карты выключите рамку."
         } else {
             "Касание выбирает дивизию. Перетаскивание двигает карту."
         },
-        Rect::new(panel.x + 8., panel.y + 57., panel.w - 16., 44.),
-        13.,
+        Rect::new(panel.x + 8., panel.y + 38., panel.w - 16., 42.),
+        12.,
         ui::MUTED,
     );
-    let width = (panel.w - 25.) / 4.;
-    for (i, title) in ["Выбор", "Рамка", "Двигать", "Армия"]
-        .into_iter()
-        .enumerate()
-    {
-        if button(
-            title,
-            Rect::new(
-                panel.x + 5. + i as f32 * (width + 5.),
-                panel.bottom() - 57.,
-                width,
-                48.,
-            ),
-            (i == 0 && view.touch_add) || (i == 1 && view.touch_box) || (i == 2 && view.touch_move),
-            tap,
-        ) {
-            match i {
-                0 => {
-                    view.touch_add = !view.touch_add;
-                    view.touch_move = false;
-                    view.touch_box = false;
-                }
-                1 => {
-                    view.touch_box = !view.touch_box;
-                    view.touch_move = false;
-                }
-                2 => {
-                    view.touch_move = !view.touch_move;
-                    view.touch_box = false;
-                }
-                _ => {
-                    view.selected_army = crate::army_command_ui::selected_army(view, w);
-                    view.show_command(false);
-                    navigate(&mut m, MobilePage::Army);
-                    m.advanced = false;
-                }
-            }
-        }
-    }
+    let bar = Rect::new(
+        panel.x + 5.,
+        panel.y + 84.,
+        panel.w - 10.,
+        (panel.bottom() - panel.y - 90.).max(1.),
+    );
+    crate::command_bar::draw(world, tag, w, view, bar, tap);
     view.mobile = m;
 }

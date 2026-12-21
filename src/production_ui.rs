@@ -141,6 +141,11 @@ pub fn draw(
     let compact = screen_width() < 760.0;
     ui::panel(area.x, area.y, area.w, area.h);
     ui::header(area.x + 4.0, area.y + 4.0, area.w - 8.0, "ПРОИЗВОДСТВО");
+    // Original HOI4 factory icon marks the production section.
+    crate::hoi_assets::production_icon(
+        "civ_factory",
+        Rect::new(area.x + area.w - 72.0, area.y + 9.0, 22.0, 22.0),
+    );
     if ui::small_button(
         "X",
         Rect::new(area.right() - 38.0, area.y + 7.0, 27.0, 25.0),

@@ -22,7 +22,8 @@ fn safe(name: &str) -> bool {
 fn path(kind: &str, key: &str) -> Option<String> {
     if !matches!(
         kind,
-        "research" | "equipment" | "portraits" | "flags" | "focus"
+        "research" | "equipment" | "portraits" | "flags" | "focus" | "army"
+        | "construction" | "production"
     ) || !safe(key)
     {
         return None;
@@ -101,6 +102,16 @@ pub fn portrait(character_id: &str, r: Rect) -> bool {
 }
 pub fn country_portrait(tag: &str, r: Rect) -> bool {
     draw("portraits", &format!("country_{tag}"), r)
+}
+/// Command-bar icon imported from the installed HOI4 interface.
+pub fn command_icon(key: &str, r: Rect) -> bool {
+    draw("army", key, r)
+}
+pub fn construction_icon(key: &str, r: Rect) -> bool {
+    draw("construction", key, r)
+}
+pub fn production_icon(key: &str, r: Rect) -> bool {
+    draw("production", key, r)
 }
 #[cfg(test)]
 mod tests {
