@@ -18,11 +18,11 @@
 
 ## Architecture
 
-The game still calls the macroquad API (`use macroquad::prelude::*;`). The
-crate at `crates/macroquad` is a drop-in implementation of the used subset on
-top of `winit 0.29` and `wgpu 0.19`, so the ~27 UI modules were not rewritten.
+Gameplay and UI modules call the Vulkan API (`use vulkan::prelude::*;`). The
+crate at `crates/vulkan` implements that 2D API on top of `winit 0.29` and
+`wgpu 0.19`.
 
-- `crates/macroquad/src/render.rs`
+- `crates/vulkan/src/render.rs`
   - wgpu instance restricted to `Backends::VULKAN`; this is deliberate so the
     Windows test path and Android use the same driver stack.
   - One 2D pipeline and one dynamic vertex buffer. Draw calls append triangles
@@ -32,7 +32,7 @@ top of `winit 0.29` and `wgpu 0.19`, so the ~27 UI modules were not rewritten.
   - Map textures are uploaded once; the glyph atlas uploads only new glyphs and
     updates dirty subregions.
   - Scissor rectangles are supported for clipped UI panels.
-- `crates/macroquad/src/window.rs`
+- `crates/vulkan/src/window.rs`
   - `next_frame().await` is driven by `RedrawRequested` through a small custom
     executor; one poll per displayed frame, one present per frame.
   - Desktop: `run()` creates the window, device and renderer once.
@@ -40,13 +40,15 @@ top of `winit 0.29` and `wgpu 0.19`, so the ~27 UI modules were not rewritten.
     first resume) the device. `Suspended` drops the swapchain and window while
     keeping the device, textures and game state, so an app switch resumes into
     the same campaign.
-- `crates/macroquad/src/input.rs`
-  - Keyboard, mouse, wheel, touch and IME input mapped to the macroquad input
+- `crates/vulkan/src/input.rs`
+  - Keyboard, mouse, wheel, touch and IME input exposed through the input
     functions used by the game.
-- `crates/macroquad/src/text.rs`
+- `crates/vulkan/src/platform.rs`
+  - Soft-keyboard toggle and the Android app-private data path.
+- `crates/vulkan/src/text.rs`
   - `fontdue` rasterisation into the shared glyph atlas.
 - `src/platform_storage.rs`
-  - Android saves go to `AndroidApp::internal_data_path()` (`getFilesDir()`);
+  - Android saves go to `vulkan::platform::android::internal_data_path()` (`getFilesDir()`);
     desktop keeps the existing `data/` folder.
 
 ## Windows
@@ -119,7 +121,10 @@ The APK needs a shared-library target and the Android build tools:
 
 ## Files
 
-- `Cargo.toml`: path dependency on the local `crates/macroquad`.
-- `crates/macroquad/`: the Vulkan backend.
+- `Cargo.toml`: path dependency on the local `crates/vulkan`.
+- `crates/vulkan/`: the Vulkan backend.
 - `src/main.rs`: desktop `main` and Android `android_main` entry points.
 - `src/platform_storage.rs`: Android `getFilesDir()` saves.
+- `tools/audit/cargo-ac0ee26.lock`: pinned historical lock for the upstream audit
+  snapshot; it deliberately still names the old upstream dependencies and is
+  not used by the game build.

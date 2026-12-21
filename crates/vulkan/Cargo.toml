@@ -1,12 +1,12 @@
 [package]
-name = "macroquad"
-version = "0.4.0"
+name = "vulkan"
+version = "0.1.0"
 edition = "2021"
-description = "Vulkan (wgpu) 2D renderer implementing the subset of macroquad used by HOI4 Mobile"
+description = "Vulkan (wgpu) 2D renderer for HOI4 Mobile"
 license = "MIT"
 
 [lib]
-name = "macroquad"
+name = "vulkan"
 path = "src/lib.rs"
 
 [dependencies]

@@ -13,7 +13,7 @@ pub enum FilterMode {
     Linear,
 }
 
-/// Raw RGBA8 image data, mirroring `macroquad::Image`.
+/// Raw RGBA8 image data uploaded to Vulkan textures.
 pub struct Image {
     pub width: u16,
     pub height: u16,

@@ -1,5 +1,5 @@
 //! Original small line/silhouette icons, shared by navigation and management.
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Icon {

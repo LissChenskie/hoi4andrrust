@@ -1,5 +1,5 @@
 //! Shared campaign geometry. Drawing and pointer blocking use these rectangles.
-use macroquad::prelude::{Rect, Vec2};
+use vulkan::prelude::{Rect, Vec2};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Layout {
@@ -26,8 +26,8 @@ impl Layout {
     }
     pub fn current() -> Self {
         Self::new(
-            macroquad::prelude::screen_width(),
-            macroquad::prelude::screen_height(),
+            vulkan::prelude::screen_width(),
+            vulkan::prelude::screen_height(),
         )
     }
     pub fn primary(self) -> Rect {

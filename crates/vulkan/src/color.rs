@@ -1,4 +1,4 @@
-//! Straight-alpha RGBA colour, matching `macroquad::Color`.
+//! Straight-alpha RGBA colour used by the Vulkan renderer.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color {

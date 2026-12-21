@@ -95,7 +95,7 @@ use std::fs;
 use std::path::Path;
 
 use image::GenericImageView;
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 use session::{CountryConstruction, GameSession};
 
 const MAP_BITMAP_PATH: &str = "data/hoi4/map/provinces.bmp";
@@ -3124,14 +3124,14 @@ fn draw_settings() -> Screen {
 
 #[cfg(not(target_os = "android"))]
 fn main() {
-    macroquad::window::run(window_conf(), game_main());
+    vulkan::window::run(window_conf(), game_main());
 }
 
 /// NativeActivity entry point looked up by `android-activity`.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub fn android_main(app: macroquad::window::AndroidApp) {
-    macroquad::window::run_android(app, window_conf(), game_main());
+pub fn android_main(app: vulkan::window::AndroidApp) {
+    vulkan::window::run_android(app, window_conf(), game_main());
 }
 
 async fn game_main() {

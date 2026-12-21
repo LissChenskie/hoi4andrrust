@@ -2,7 +2,7 @@
 //! grids, not to the whole folder. No graphics context is needed to build it.
 use crate::pdx::{Entry, atom, block};
 use crate::research::{ResearchCatalogue, ResearchKind, Technology};
-use macroquad::prelude::{Vec2, vec2};
+use vulkan::prelude::{Vec2, vec2};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default)]

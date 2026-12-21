@@ -1,6 +1,6 @@
 //! A simple static uniform-grid spatial index for map markers.
 //! Lookup cost scales with visible map cells instead of all world markers.
-use macroquad::prelude::Rect;
+use vulkan::prelude::Rect;
 
 #[derive(Debug, Default)]
 pub struct SpatialGrid {

@@ -6,9 +6,9 @@ viewer, and province ID lookup. It is not yet a playable HOI4 replacement.
 
 ## Current milestone
 
-- Rust application shell with a Vulkan (`wgpu`) renderer. The UI code still uses
-  a local, drop-in `macroquad` API (`crates/macroquad`) so gameplay/UI modules
-  stay backend-agnostic.
+- Rust application shell with a Vulkan (`wgpu`) renderer. Gameplay and UI
+  modules use the local `vulkan` API (`crates/vulkan`) and render only through
+  Vulkan on Windows and Android.
 - Main menu and navigation to country select and the map viewer.
 - Loads a local BMP province raster and HOI4 definition table (semicolon-delimited
   vanilla format, comma-delimited also accepted).

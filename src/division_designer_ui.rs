@@ -7,7 +7,7 @@ use crate::{
     warfare::Warfare,
     world::World,
 };
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 use std::collections::BTreeSet;
 #[derive(Debug, Default)]
 pub struct DesignerView {
@@ -576,7 +576,7 @@ pub fn draw(
         v.name_active,
     ) {
         v.name_active = true;
-        macroquad::miniquad::window::show_keyboard(true);
+        vulkan::platform::show_keyboard(true);
     }
     if v.name_active {
         let t = v.draft.as_mut().unwrap();
@@ -590,7 +590,7 @@ pub fn draw(
         }
         if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Escape) {
             v.name_active = false;
-            macroquad::miniquad::window::show_keyboard(false);
+            vulkan::platform::show_keyboard(false);
         }
     }
     y += 34.0;

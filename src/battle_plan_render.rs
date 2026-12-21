@@ -8,7 +8,7 @@ use crate::{
     warfare::Warfare,
     world::World,
 };
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

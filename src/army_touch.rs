@@ -1,5 +1,5 @@
 //! Pointer policy shared by the mobile army screen and its tests.
-use macroquad::prelude::{Rect, Vec2};
+use vulkan::prelude::{Rect, Vec2};
 #[derive(Debug, Default)]
 pub struct Gesture {
     start: Option<Vec2>,

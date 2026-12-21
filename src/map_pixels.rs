@@ -90,8 +90,8 @@ impl StateBounds {
         self.bottom - self.top + 1
     }
 
-    pub fn rect(self) -> macroquad::prelude::Rect {
-        macroquad::prelude::Rect::new(
+    pub fn rect(self) -> vulkan::prelude::Rect {
+        vulkan::prelude::Rect::new(
             self.left as f32,
             self.top as f32,
             self.width() as f32,
@@ -139,10 +139,10 @@ pub fn outline_rgba(
 /// the HUD or outside the map. Returns (source UV pixel rect, destination rect).
 pub fn visible_outline(
     bounds: StateBounds,
-    visible_world: macroquad::prelude::Rect,
-    screen_view: macroquad::prelude::Rect,
-) -> Option<(macroquad::prelude::Rect, macroquad::prelude::Rect)> {
-    use macroquad::prelude::Rect;
+    visible_world: vulkan::prelude::Rect,
+    screen_view: vulkan::prelude::Rect,
+) -> Option<(vulkan::prelude::Rect, vulkan::prelude::Rect)> {
+    use vulkan::prelude::Rect;
     if visible_world.w <= 0.0
         || visible_world.h <= 0.0
         || screen_view.w <= 0.0
@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn selected_outline_is_clipped_to_map_view() {
-        use macroquad::prelude::Rect;
+        use vulkan::prelude::Rect;
         let bounds = StateBounds {
             left: 100,
             top: 100,

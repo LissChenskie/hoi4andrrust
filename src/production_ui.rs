@@ -4,7 +4,7 @@ use crate::hoi_ui as ui;
 use crate::production::{Equipment, ProductionRules, ProductionState};
 use crate::world::World;
 use crate::{draw_ui_text, measure_ui_text};
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 
 #[derive(Debug, Default)]
 pub struct ProductionView {

@@ -1,6 +1,6 @@
 //! Battle summary uses the same participant IDs and hourly state as combat.
 use crate::{army_ui::ArmyView, hoi_ui as ui, land_combat::BattleOutcome, warfare::Warfare};
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 pub fn draw(tag: &str, w: &mut Warfare, view: &mut ArmyView, r: Rect) {
     let _clip = ui::clip(r);
     let ids: Vec<_> = w

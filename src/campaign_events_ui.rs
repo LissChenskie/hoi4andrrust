@@ -5,7 +5,7 @@ use crate::{
     research::{ResearchCatalogue, ResearchRules},
     session::GameSession,
 };
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 #[derive(Default)]
 pub struct View {
     key: Option<(String, u64, u64)>,

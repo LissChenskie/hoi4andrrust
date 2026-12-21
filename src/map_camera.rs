@@ -1,6 +1,6 @@
 //! Pure camera math and touch-gesture tracking for large strategy maps.
 //! Kept separate from Macroquad input so transformations are unit-testable.
-use macroquad::prelude::{Rect, Vec2, vec2};
+use vulkan::prelude::{Rect, Vec2, vec2};
 
 pub const MIN_ZOOM: f32 = 1.0;
 pub const MAX_ZOOM: f32 = 24.0;

@@ -2,7 +2,7 @@
 use crate::{
     army_ui::ArmyView, hoi_ui as ui, production::ProductionState, warfare::Warfare, world::World,
 };
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 
 pub fn draw(
     world: &World,

@@ -4,7 +4,7 @@ use crate::game::GameDate;
 use crate::hoi_ui as ui;
 use crate::research::{CountryResearch, ResearchCatalogue, ResearchRules, ResearchWorld};
 use crate::{draw_ui_text, measure_ui_text};
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 
 #[derive(Debug, Default)]
 pub struct ResearchView {

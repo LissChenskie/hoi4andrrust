@@ -17,7 +17,7 @@ use crate::{
     warfare::Warfare,
     world::World,
 };
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {

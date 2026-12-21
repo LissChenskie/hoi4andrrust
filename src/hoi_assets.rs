@@ -1,7 +1,7 @@
 //! Optional HOI4 graphics imported locally from a user's installed copy.
 //! Only preview images under data/hoi4/ui are loaded; no proprietary images
 //! are committed with this independent Rust project.
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,

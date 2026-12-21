@@ -1,6 +1,5 @@
-//! A small Vulkan (`wgpu`) based reimplementation of the parts of `macroquad`
-//! that HOI4 Mobile uses. The goal is a drop-in `use macroquad::prelude::*;`
-//! replacement so the whole game renders through Vulkan on Windows and Android.
+//! Vulkan (`wgpu`) 2D renderer for HOI4 Mobile. Gameplay and UI modules import
+//! `use vulkan::prelude::*;` and render through Vulkan on Windows and Android.
 //!
 //! This is intentionally a 2D immediate-mode renderer: every draw call appends
 //! textured triangles to a per-frame batch, which is uploaded and submitted
@@ -11,7 +10,7 @@
 pub mod color;
 pub mod input;
 pub mod math;
-pub mod miniquad;
+pub mod platform;
 pub mod render;
 pub mod text;
 pub mod texture;

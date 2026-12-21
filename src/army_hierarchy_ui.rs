@@ -6,7 +6,7 @@ use crate::{
     hoi_ui as ui,
     warfare::Warfare,
 };
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HierarchyRow {

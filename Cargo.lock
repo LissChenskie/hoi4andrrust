@@ -691,10 +691,10 @@ name = "hoi4-mobile"
 version = "0.1.0"
 dependencies = [
  "image",
- "macroquad",
  "miniz_oxide 0.8.9",
  "serde",
  "serde_json",
+ "vulkan",
 ]
 
 [[package]]
@@ -889,17 +889,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "macroquad"
-version = "0.4.0"
-dependencies = [
- "bytemuck",
- "fontdue",
- "pollster",
- "wgpu",
- "winit",
-]
 
 [[package]]
 name = "malloc_buf"
@@ -1669,6 +1658,17 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vulkan"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "fontdue",
+ "pollster",
+ "wgpu",
+ "winit",
+]
 
 [[package]]
 name = "walkdir"

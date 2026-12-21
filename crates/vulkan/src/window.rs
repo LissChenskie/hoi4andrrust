@@ -19,7 +19,7 @@ use winit::window::{Window, WindowBuilder};
 use crate::input;
 use crate::render::{self, Gfx};
 
-/// Minimal subset of `macroquad::Conf` used by the game.
+/// Window configuration used by the Vulkan backend.
 pub struct Conf {
     pub window_title: String,
     pub window_width: i32,
@@ -33,7 +33,7 @@ pub struct Conf {
 impl Default for Conf {
     fn default() -> Self {
         Self {
-            window_title: "Macroquad".to_owned(),
+            window_title: "HOI4 Mobile".to_owned(),
             window_width: 1280,
             window_height: 720,
             high_dpi: true,
@@ -369,19 +369,8 @@ pub(crate) fn request_redraw() {
     });
 }
 
-/// Compatibility shim for `hoi_ui`'s scissor guard.
-pub struct QuadGl;
-
-impl QuadGl {
-    pub fn scissor(&mut self, rect: Option<(i32, i32, i32, i32)>) {
-        render::set_scissor_px(rect);
-    }
-}
-
-pub struct InternalGl {
-    pub quad_gl: QuadGl,
-}
-
-pub fn get_internal_gl() -> InternalGl {
-    InternalGl { quad_gl: QuadGl }
+/// Set the scissor rectangle in physical framebuffer pixels.
+/// `None` resets clipping to the whole surface.
+pub fn set_scissor(rect: Option<(i32, i32, i32, i32)>) {
+    render::set_scissor_px(rect);
 }

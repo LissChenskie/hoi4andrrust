@@ -10,7 +10,7 @@ pub fn game_file(name: &str) -> Result<PathBuf, String> {
     }
     #[cfg(target_os = "android")]
     {
-        let directory = macroquad::miniquad::native::android::internal_data_path()
+        let directory = vulkan::platform::android::internal_data_path()
             .ok_or_else(|| "Android app data directory unavailable".to_string())?;
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         Ok(directory.join(name))

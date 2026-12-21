@@ -5,7 +5,7 @@ use crate::hoi_ui as ui;
 use crate::peace::{ConferencePhase, PeaceAction, PeaceSystem};
 use crate::warfare::Warfare;
 use crate::world::World;
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 use std::collections::BTreeSet;
 
 #[derive(Debug, Default)]

@@ -1,7 +1,7 @@
 //! Adaptive army inspector reached through the existing Army/Officer controls.
 //! Release-based taps, fixed navigation and virtualized lists; no duplicate units.
 use crate::{army_projection, army_ui::ArmyView, hoi_ui as ui, warfare::Warfare, world::World};
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum MobilePage {
     #[default]

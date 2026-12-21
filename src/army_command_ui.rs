@@ -6,7 +6,7 @@ use crate::{
     hoi_ui as ui,
     warfare::Warfare,
 };
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 
 pub fn draw(
     tag: &str,
@@ -281,7 +281,7 @@ pub fn draw(
         view.army_name = army.name.clone();
         view.name_target = 0;
         view.edit_army_name = true;
-        macroquad::miniquad::window::show_keyboard(true);
+        vulkan::platform::show_keyboard(true);
     }
     if view.edit_army_name {
         while let Some(ch) = get_char_pressed() {
@@ -309,7 +309,7 @@ pub fn draw(
             }
             w.command.revision += 1;
             view.edit_army_name = false;
-            macroquad::miniquad::window::show_keyboard(false);
+            vulkan::platform::show_keyboard(false);
         }
         ui::label(
             &view.army_name,
@@ -394,7 +394,7 @@ pub fn draw(
             view.army_name = group.name.clone();
             view.name_target = 1;
             view.edit_army_name = true;
-            macroquad::miniquad::window::show_keyboard(true);
+            vulkan::platform::show_keyboard(true);
         }
         y += 26.0;
         if commander_tile(
@@ -498,7 +498,7 @@ pub fn draw(
         view.army_name = theater_name;
         view.name_target = 2;
         view.edit_army_name = true;
-        macroquad::miniquad::window::show_keyboard(true);
+        vulkan::platform::show_keyboard(true);
     }
     y += 34.0;
     if ui::small_button("Новый театр", Rect::new(x, y, half, 28.0), false) {

@@ -10,7 +10,7 @@ use crate::{
     country_display_name, draw_ui_text,
     world::World,
 };
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 
 pub struct ConstructionView {
     pub open: bool,

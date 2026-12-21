@@ -3,7 +3,7 @@
 use crate::military_model::DivisionId;
 use crate::warfare::Warfare;
 use crate::world::World;
-use macroquad::prelude::{Rect, Vec2, vec2};
+use vulkan::prelude::{Rect, Vec2, vec2};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default)]

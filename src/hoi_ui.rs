@@ -1,7 +1,7 @@
 //! Original dark-steel grand-strategy UI skin, rendered procedurally.
 //! No copyrighted HOI4 interface textures or sprites are bundled.
 use crate::{draw_ui_text, measure_ui_text};
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 
 pub const GOLD: Color = Color::new(0.76, 0.69, 0.48, 1.0);
 pub const TEXT: Color = Color::new(0.87, 0.86, 0.82, 1.0);
@@ -17,19 +17,15 @@ pub struct ClipGuard {
     previous: Option<Rect>,
 }
 fn set_clip(rect: Option<Rect>) {
-    let dpi = macroquad::window::screen_dpi_scale();
-    unsafe {
-        macroquad::window::get_internal_gl()
-            .quad_gl
-            .scissor(rect.map(|r| {
-                (
-                    (r.x * dpi).round() as i32,
-                    (r.y * dpi).round() as i32,
-                    (r.w * dpi).round().max(0.0) as i32,
-                    (r.h * dpi).round().max(0.0) as i32,
-                )
-            }));
-    }
+    let dpi = vulkan::window::screen_dpi_scale();
+    vulkan::window::set_scissor(rect.map(|r| {
+        (
+            (r.x * dpi).round() as i32,
+            (r.y * dpi).round() as i32,
+            (r.w * dpi).round().max(0.0) as i32,
+            (r.h * dpi).round().max(0.0) as i32,
+        )
+    }));
 }
 pub fn clip(rect: Rect) -> ClipGuard {
     let previous = CLIP_RECT.with(|c| c.get());

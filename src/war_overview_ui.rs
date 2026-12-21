@@ -7,7 +7,7 @@ use crate::peace::PeaceSystem;
 use crate::research::ResearchWorld;
 use crate::warfare::Warfare;
 use crate::world::World;
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 
 pub fn badge_bounds() -> Rect {
     let width = (screen_width() * 0.25).clamp(135.0, 210.0);

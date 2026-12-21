@@ -5,7 +5,7 @@ use crate::{
     research::{ResearchCatalogue, ResearchRules},
     session::GameSession,
 };
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 use std::collections::BTreeMap;
 #[derive(Debug, Clone)]
 pub enum Request {

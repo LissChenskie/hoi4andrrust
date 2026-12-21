@@ -1,7 +1,7 @@
 //! Optional, locally imported HOI4 unit icon preview textures.
 //! No proprietary textures are committed to this repository. The user imports
 //! their own installed game resources with tools/import_hoi4_division_icons.py.
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 use std::{cell::RefCell, collections::BTreeMap};
 
 thread_local! {

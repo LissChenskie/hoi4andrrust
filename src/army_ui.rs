@@ -4,7 +4,7 @@ use crate::production::{ProductionRules, ProductionState};
 use crate::warfare::Warfare;
 use crate::world::World;
 use crate::{draw_ui_text, hoi_ui as ui};
-use macroquad::prelude::*;
+use vulkan::prelude::*;
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
