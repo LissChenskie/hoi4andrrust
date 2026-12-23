@@ -14,7 +14,10 @@ pub mod platform;
 pub mod render;
 pub mod text;
 pub mod texture;
+pub mod ui;
 pub mod window;
+
+pub use egui;
 
 pub use crate::color::Color;
 pub use crate::input::*;

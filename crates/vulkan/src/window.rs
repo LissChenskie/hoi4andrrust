@@ -18,6 +18,7 @@ use winit::window::{Window, WindowBuilder};
 
 use crate::input;
 use crate::render::{self, Gfx};
+use crate::ui;
 
 /// Window configuration used by the Vulkan backend.
 pub struct Conf {
@@ -130,7 +131,16 @@ enum WindowAction {
 }
 
 /// Apply an event that behaves the same on desktop and Android.
+pub(crate) fn window() -> Option<Arc<Window>> {
+    WINDOW.with(|slot| slot.borrow().clone())
+}
+
 fn handle_window_event(event: WindowEvent, window: &Window) -> WindowAction {
+    ui::on_window_event(window, &event);
+    let egui_owns_pointer = matches!(
+        event,
+        WindowEvent::MouseInput { .. } | WindowEvent::Touch(_) | WindowEvent::MouseWheel { .. }
+    ) && ui::wants_pointer();
     match event {
         WindowEvent::CloseRequested => WindowAction::Close,
         WindowEvent::Resized(size) => {
@@ -149,7 +159,9 @@ fn handle_window_event(event: WindowEvent, window: &Window) -> WindowAction {
             WindowAction::None
         }
         WindowEvent::KeyboardInput { event, .. } => {
-            input::handle_key_event(&event);
+            if !ui::wants_keyboard() {
+                input::handle_key_event(&event);
+            }
             WindowAction::None
         }
         WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
@@ -162,21 +174,27 @@ fn handle_window_event(event: WindowEvent, window: &Window) -> WindowAction {
             WindowAction::None
         }
         WindowEvent::MouseInput { state, button, .. } => {
-            input::handle_mouse_button(button, state);
+            if !egui_owns_pointer {
+                input::handle_mouse_button(button, state);
+            }
             WindowAction::None
         }
         WindowEvent::MouseWheel { delta, .. } => {
-            input::handle_wheel(delta);
+            if !egui_owns_pointer {
+                input::handle_wheel(delta);
+            }
             WindowAction::None
         }
         WindowEvent::Touch(touch) => {
-            input::handle_touch(
-                touch.id,
-                touch.phase,
-                touch.location.x,
-                touch.location.y,
-                window.scale_factor(),
-            );
+            if !egui_owns_pointer {
+                input::handle_touch(
+                    touch.id,
+                    touch.phase,
+                    touch.location.x,
+                    touch.location.y,
+                    window.scale_factor(),
+                );
+            }
             WindowAction::None
         }
         WindowEvent::RedrawRequested => WindowAction::Redraw,
@@ -238,6 +256,7 @@ pub fn run(conf: Conf, future: impl Future<Output = ()> + 'static) {
         .expect("failed to create window");
     let window = Arc::new(window);
     WINDOW.with(|slot| *slot.borrow_mut() = Some(window.clone()));
+    ui::attach(&window);
 
     // Text input on winit 0.29 arrives through IME commit events.
     window.set_ime_allowed(true);
@@ -320,6 +339,7 @@ pub fn run_android(
             update_metrics(&window, physical);
             LAST_FRAME.with(|last| last.set(Instant::now()));
             WINDOW.with(|slot| *slot.borrow_mut() = Some(window.clone()));
+            ui::attach(&window);
             window.request_redraw();
             current = Some(window);
         }
@@ -327,6 +347,7 @@ pub fn run_android(
             // The native window is destroyed after this callback: drop the
             // swapchain and our window handle before it returns.
             render::detach_surface();
+            ui::detach();
             WINDOW.with(|slot| *slot.borrow_mut() = None);
             current = None;
         }

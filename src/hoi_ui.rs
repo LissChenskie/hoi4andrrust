@@ -346,9 +346,6 @@ pub fn disabled(text: &str, rect: Rect, reason: &str) {
     tooltip(rect, text, reason);
 }
 
-pub fn placeholder(rect: Rect, text: &str) {
-    disabled(text, rect, "ЗАГЛУШКА · Эта механика ещё не реализована.");
-}
 
 #[derive(Default)]
 struct TooltipState {

@@ -112,6 +112,8 @@ def main():
     ap.add_argument("--game", type=Path, required=True, help="Installed HOI4 root")
     ap.add_argument("--out", type=Path, default=Path("data/hoi4/ui"))
     ap.add_argument("--limit", type=int, default=7500)
+    ap.add_argument("--direct-only", action="store_true",
+                    help="Import only direct technology/equipment/icon .dds files")
     args = ap.parse_args()
     if args.limit < 1 or args.limit > 15000: ap.error("--limit must be between 1 and 15000")
     try:
@@ -142,7 +144,7 @@ def main():
             cache.move_to_end(key)
             cache[key].save(destination,"PNG")
             return True
-        except (OSError, ValueError, MemoryError):
+        except (OSError, ValueError, MemoryError, NotImplementedError):
             counts["decode_failed"] += 1
             return False
 
@@ -159,7 +161,41 @@ def main():
             counts["gfx_read_failed"] += 1
     counts["sprite_defs"] = len(sprites)
 
-    for name, (source,frames,declared) in sorted(sprites.items()):
+    # Technology and equipment icons are often stored as plain .dds files named
+    # by the simulation ID, without any spriteType declaration. Read them by
+    # stem *before* generic sprites so research/production icons are never cut
+    # off by --limit.
+    direct_dirs = [
+        (game/"gfx"/"interface"/"technologies", ("research", "equipment")),
+        (game/"gfx"/"texticons", ("research", "equipment", "production", "construction")),
+        (game/"gfx"/"interface"/"archetypes", ("equipment",)),
+        (game/"gfx"/"interface"/"division_equipment", ("equipment",)),
+        (game/"gfx"/"interface"/"goals", ("focus",)),
+        (game/"gfx"/"interface"/"goals/shine", ("focus",)),
+        (game/"gfx"/"interface"/"ideas", ("research", "equipment", "production")),
+    ]
+    for directory, categories_out in direct_dirs:
+        if not directory.is_dir(): continue
+        for path in sorted(directory.iterdir()):
+            if not path.is_file() or path.suffix.lower() not in IMG_EXT: continue
+            if not SAFE.fullmatch(path.stem): continue
+            for category in categories_out:
+                if write_preview(path, out/category/(path.stem+".png")):
+                    counts["direct_icons"] += 1
+
+    if args.direct_only:
+        for key,value in sorted(counts.items()): print(f"{key}: {value}")
+        print(f"Local previews: {out}")
+        print("These images come from your installed game; do not commit or redistribute them.")
+        return
+
+    priority = ("technologies.gfx", "equipment.gfx", "texticons.gfx", "topbar.gfx", "menubar.gfx")
+    def sprite_order(item):
+        name, (_, _, declared) = item
+        lower = declared.lower()
+        rank = next((i for i, p in enumerate(priority) if lower.endswith("/" + p)), len(priority))
+        return (rank, name)
+    for name, (source,frames,declared) in sorted(sprites.items(), key=sprite_order):
         if counts["art_files"] >= args.limit: break
         for category in categories(declared):
             for key in aliases(name):

@@ -21,6 +21,8 @@ mod construction_map;
 mod construction_ui;
 mod division_designer_ui;
 mod division_icons;
+mod egui_shell;
+mod egui_theme;
 mod logistics;
 mod mobile_army_ui;
 mod naval_carrier;
@@ -1682,7 +1684,7 @@ fn draw_main_menu(
             "Кампания ещё не начата. Выберите страну в одиночной игре.",
         );
     }
-    hoi_ui::placeholder(Rect::new(x, y + 110.0, width, 45.0), "Сетевая игра");
+    hoi_ui::disabled("Сетевая игра (не реализована)", Rect::new(x, y + 110.0, width, 45.0), "Мультиплеер пока не подключён.");
     if button("Настройки", x, y + 165.0, width, 45.0) {
         return Screen::Settings;
     }
@@ -2001,20 +2003,14 @@ fn draw_country_select(
             hoi_ui::TEXT,
         );
         hoi_ui::label(
-            "ЗАГЛУШКА",
+            "Н/Д",
             Rect::new(info.x + 100.0, info.y + 215.0, info.w - 115.0, 20.0),
             11.0,
             hoi_ui::GOLD,
         );
         if info.h > 340.0 {
-            hoi_ui::placeholder(
-                Rect::new(info.x + 14.0, info.bottom() - 91.0, info.w - 28.0, 31.0),
-                "Исторические национальные фокусы",
-            );
-            hoi_ui::placeholder(
-                Rect::new(info.x + 14.0, info.bottom() - 49.0, info.w - 28.0, 31.0),
-                "Настройка сложности",
-            );
+            hoi_ui::label("Исторические национальные фокусы: загружаются из common/national_focus", Rect::new(info.x + 14.0, info.bottom() - 91.0, info.w - 28.0, 20.0), 11.0, hoi_ui::MUTED);
+            hoi_ui::label("Сложность: стандартная", Rect::new(info.x + 14.0, info.bottom() - 49.0, info.w - 28.0, 20.0), 11.0, hoi_ui::MUTED);
         }
     }
     let bw = if compact { width - 32.0 } else { 300.0 };
@@ -2818,16 +2814,9 @@ fn draw_map_viewer(
         MapMode::Terrain => 2,
     });
     hoi_ui::block_input(hud.menu || hud.detail.is_some() || hud.map_palette);
-    let actions = campaign_ui::draw_chrome(
-        hud,
-        world,
-        player_country,
-        military,
-        production_state,
-        research_world,
-        army_view,
-        mode,
-    );
+    let actions = vulkan::ui::draw(|ctx| {
+        crate::egui_shell::draw(ctx, hud, world, player_country, military)
+    });
     for action in actions {
         handle_hud_action(
             action,
@@ -3092,11 +3081,8 @@ fn draw_settings() -> Screen {
         13.0,
         hoi_ui::TEXT,
     );
-    hoi_ui::placeholder(Rect::new(x + 15.0, 157.0, w - 30.0, 32.0), "Звук и музыка");
-    hoi_ui::placeholder(
-        Rect::new(x + 15.0, 198.0, w - 30.0, 32.0),
-        "Переназначение клавиш",
-    );
+    hoi_ui::label("Звук: системный (настройка будет добавлена)", Rect::new(x + 15.0, 163.0, w - 30.0, 24.0), 13.0, hoi_ui::TEXT);
+    hoi_ui::label("Графика: Vulkan/wgpu, адаптивный интерфейс", Rect::new(x + 15.0, 198.0, w - 30.0, 24.0), 13.0, hoi_ui::TEXT);
     hoi_ui::section("ЛОКАЛЬНЫЕ ДАННЫЕ", x + 12.0, 257.0, w - 24.0);
     for (i, text) in [
         "Данные игры: data/hoi4 рядом с Cargo.toml",

@@ -15,6 +15,11 @@ wgpu = { version = "0.19", default-features = false, features = ["wgsl", "vulkan
 pollster = "0.3"
 fontdue = "0.9"
 bytemuck = { version = "1", features = ["derive"] }
+# Open-source immediate-mode UI layer (MIT/Apache-2.0) for the HOI4-style
+# campaign shell, tooltips, scrolling and touch-sized controls.
+egui = { version = "0.27", default-features = false, features = ["bytemuck"] }
+egui-winit = { version = "0.27", default-features = false }
+egui-wgpu = { version = "0.27", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Winit's Android backend needs the native-activity glue to receive the

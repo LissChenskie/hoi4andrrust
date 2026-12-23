@@ -62,6 +62,7 @@ pub(crate) struct Gfx {
     pub format: wgpu::TextureFormat,
     pub bind_group_layout: wgpu::BindGroupLayout,
     pub pipeline: wgpu::RenderPipeline,
+    pub egui_renderer: egui_wgpu::Renderer,
     pub vertex_buffer: wgpu::Buffer,
     pub vertex_capacity: u64,
     pub textures: HashMap<u64, GpuTexture>,
@@ -230,6 +231,7 @@ impl Gfx {
             });
 
         let pipeline = Self::build_pipeline(&device, &bind_group_layout, format);
+        let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
 
         let vertex_capacity = 64 * 1024;
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -249,6 +251,7 @@ impl Gfx {
             format,
             bind_group_layout,
             pipeline,
+            egui_renderer,
             vertex_buffer,
             vertex_capacity,
             textures: HashMap::new(),
@@ -976,6 +979,40 @@ pub(crate) fn present() {
                 pass.set_scissor_rect(scissor.0, scissor.1, scissor.2, scissor.3);
                 pass.draw(range.start..range.end, 0..1);
             }
+        }
+        let (paint_jobs, textures_delta) = crate::ui::take_paint();
+        if !paint_jobs.is_empty() {
+            let descriptor = crate::ui::screen_descriptor(width, height);
+            for (id, delta) in &textures_delta.set {
+                gfx.egui_renderer
+                    .update_texture(&gfx.device, &gfx.queue, *id, delta);
+            }
+            for id in &textures_delta.free {
+                gfx.egui_renderer.free_texture(id);
+            }
+            let _command_buffers = gfx.egui_renderer.update_buffers(
+                &gfx.device,
+                &gfx.queue,
+                &mut encoder,
+                &paint_jobs,
+                &descriptor,
+            );
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            gfx.egui_renderer
+                .render(&mut pass, &paint_jobs, &descriptor);
         }
         gfx.queue.submit(Some(encoder.finish()));
         frame.present();
