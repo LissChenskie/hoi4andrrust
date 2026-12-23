@@ -114,6 +114,131 @@ fn submit(view: &mut ArmyView, w: &mut Warfare, world: &World, tag: &str, pendin
         view.cancel_tool();
     }
 }
+pub fn apply_tool(index: usize, view: &mut ArmyView, w: &mut Warfare, world: &World, tag: &str) -> Result<(), String> {
+    let tool = match index {
+        0 => Some(Tool::Front),
+        1 => Some(Tool::Offensive),
+        2 => Some(Tool::Spearhead),
+        3 => Some(Tool::Fallback),
+        4 => Some(Tool::AreaDefense),
+        12 => Some(Tool::EditStart),
+        13 => Some(Tool::EditEnd),
+        19 => Some(Tool::EditPlan),
+        11 => Some(Tool::DeleteOrder),
+        _ => None,
+    };
+    if let Some(tool) = tool {
+        begin_tool(view, w, tag, tool);
+        return Ok(());
+    }
+    let Some(army) = view
+        .selected_army
+        .filter(|id| w.command.armies.get(id).is_some_and(|a| a.country == tag))
+    else {
+        return Err("Сначала выберите армию".into());
+    };
+    let fronts: Vec<_> = w
+        .fronts
+        .fronts
+        .values()
+        .filter(|f| f.army == army && f.country == tag)
+        .map(|f| f.id)
+        .collect();
+    let plans: Vec<_> = w
+        .plans
+        .plans
+        .values()
+        .filter(|p| p.country == tag && p.army == army)
+        .map(|p| p.id)
+        .collect();
+    let result = match index {
+        21 => {
+            view.cancel_tool();
+            begin_tool(view, w, tag, Tool::Front);
+            view.draw_new_front = true;
+            Ok(())
+        }
+        20 => {
+            if w.command.armies[&army].group.is_some() {
+                view.group_orders = !view.group_orders;
+                Ok(())
+            } else {
+                Err("Сначала включите армию в группу".into())
+            }
+        }
+        5 | 6 => view
+            .selected_plan
+            .ok_or_else(|| "Сначала нарисуйте план".into())
+            .and_then(|id| w.plans.activate(tag, id, index == 5)),
+        7 => view
+            .selected_plan
+            .ok_or_else(|| "Выберите план".into())
+            .map(|id| {
+                let p = w.plans.plans.get_mut(&id).unwrap();
+                p.mode = p.mode.next();
+                p.last_review = 0;
+            }),
+        8 => {
+            let ids: Vec<_> = view.selected.iter().copied().collect();
+            w.resume_plans(tag, &ids)
+        }
+        9 => {
+            let ids: Vec<_> = view.selected.iter().copied().collect();
+            w.detach_plans(tag, &ids)
+        }
+        10 => {
+            if !plans.is_empty() {
+                let at = view
+                    .selected_plan
+                    .and_then(|id| plans.iter().position(|p| *p == id))
+                    .unwrap_or(0);
+                view.selected_plan = Some(plans[(at + 1) % plans.len()]);
+            }
+            Ok(())
+        }
+        11 => view
+            .selected_plan
+            .ok_or_else(|| "Выберите план".into())
+            .and_then(|id| w.delete_plan(tag, id)),
+        14 => view
+            .selected_front
+            .ok_or_else(|| "Выберите фронт".into())
+            .and_then(|id| {
+                w.fronts
+                    .split(tag, id, w.fronts.fronts[&id].edges.len() / 2)
+                    .map(|_| ())
+            }),
+        15 => view
+            .selected_front
+            .zip(
+                fronts
+                    .iter()
+                    .copied()
+                    .find(|id| Some(*id) != view.selected_front),
+            )
+            .ok_or_else(|| "Нужны два фронта".into())
+            .and_then(|(a, b)| w.merge_fronts(world, tag, a, b)),
+        16 | 17 => view
+            .selected_front
+            .ok_or_else(|| "Выберите фронт".into())
+            .map(|id| {
+                let f = w.fronts.fronts.get_mut(&id).unwrap();
+                f.reserve_count = if index == 16 {
+                    (f.reserve_count + 1).min(f.assigned_divisions.len())
+                } else {
+                    f.reserve_count.saturating_sub(1)
+                };
+                f.command_revision = u64::MAX;
+            }),
+        18 => view
+            .selected_front
+            .ok_or_else(|| "Выберите фронт".into())
+            .and_then(|id| w.delete_front(tag, id)),
+        _ => Ok(()),
+    };
+    view.notice = result.map_or_else(|e| e, |_| "Приказ обновлён".into());
+    Ok(())
+}
 pub fn toolbar_bounds() -> Rect {
     if screen_width() < 760.0 {
         Rect::new(5.0, screen_height() - 230.0, screen_width() - 10.0, 158.0)
@@ -160,354 +285,6 @@ pub fn begin_tool(view: &mut ArmyView, w: &mut Warfare, tag: &str, tool: Tool) {
 fn tool_button(text: &str, rect: Rect, active: bool, tap: Option<Vec2>) -> bool {
     let _ = ui::small_button(text, rect, active);
     tap.is_some_and(|p| rect.contains(p)) && ui::inside(rect)
-}
-pub fn draw_toolbar(world: &World, tag: &str, w: &mut Warfare, view: &mut ArmyView, paused: bool) {
-    if !view.orders_visible() {
-        return;
-    }
-    let Some(army) = view
-        .selected_army
-        .filter(|id| w.command.armies.get(id).is_some_and(|a| a.country == tag))
-    else {
-        return;
-    };
-    let r = toolbar_bounds();
-    let (mx, my) = mouse_position();
-    let bounds = if view.plan_advanced {
-        let e = advanced_bounds();
-        Rect::new(r.x, e.y, r.w, r.bottom() - e.y)
-    } else {
-        Rect::new(r.x, r.y - 42., r.w, r.h + 42.)
-    };
-    let contacts = touches()
-        .iter()
-        .filter(|t| !matches!(t.phase, TouchPhase::Ended | TouchPhase::Cancelled))
-        .count();
-    let tap = view
-        .toolbar_gesture
-        .update(
-            vec2(mx, my),
-            is_mouse_button_pressed(MouseButton::Left) && ui::inside(bounds),
-            is_mouse_button_down(MouseButton::Left),
-            is_mouse_button_released(MouseButton::Left),
-            contacts,
-            bounds,
-        )
-        .tap;
-    ui::panel(r.x, r.y, r.w, r.h);
-    if view.pending_order.is_some() {
-        let width = (r.w - 16.0) / 3.0;
-        if tool_button(
-            "Отмена",
-            Rect::new(r.x + 4.0, r.y + 3.0, width, 48.0),
-            false,
-            tap,
-        ) {
-            view.cancel_tool();
-            return;
-        }
-        if tool_button(
-            "Изменить рисунок",
-            Rect::new(r.x + 8.0 + width, r.y + 3.0, width, 48.0),
-            false,
-            tap,
-        ) {
-            view.pending_order = None;
-        }
-        if tool_button(
-            "Подтвердить",
-            Rect::new(r.x + 12.0 + 2.0 * width, r.y + 3.0, width, 48.0),
-            true,
-            tap,
-        ) {
-            if let Err(e) = confirm_pending(view, w, world, tag) {
-                view.notice = e;
-            }
-        }
-        ui::paragraph(
-            &view.notice,
-            Rect::new(r.x + 4.0, r.y - 40.0, r.w - 8.0, 38.0),
-            13.0,
-            ui::GOLD,
-        );
-        return;
-    }
-    if view.plan_tool.is_some() {
-        if tool_button(
-            "Отмена",
-            Rect::new(r.x + 4., r.y + 3., (r.w / 3.).min(180.), 48.),
-            false,
-            tap,
-        ) {
-            view.cancel_tool();
-        }
-        ui::paragraph(
-            "Нарисуйте линию на карте. После рисунка появится подтверждение.",
-            Rect::new(
-                r.x + (r.w / 3.).min(180.) + 14.,
-                r.y + 6.,
-                r.w - (r.w / 3.).min(180.) - 22.,
-                48.,
-            ),
-            14.,
-            ui::GOLD,
-        );
-        return;
-    }
-    let fronts: Vec<_> = w
-        .fronts
-        .fronts
-        .values()
-        .filter(|f| f.army == army && f.country == tag)
-        .map(|f| f.id)
-        .collect();
-    if !view.selected_front.is_some_and(|id| fronts.contains(&id)) {
-        view.selected_front = fronts.first().copied();
-    }
-    let plans: Vec<_> = w
-        .plans
-        .plans
-        .values()
-        .filter(|p| p.country == tag && p.army == army)
-        .map(|p| p.id)
-        .collect();
-    if !view.selected_plan.is_some_and(|id| {
-        plans.contains(&id)
-            && w.plans.plans[&id]
-                .source_front
-                .is_none_or(|f| Some(f) == view.selected_front)
-    }) {
-        view.selected_plan = plans
-            .iter()
-            .copied()
-            .find(|id| w.plans.plans[id].source_front == view.selected_front);
-    }
-    let actions = [
-        "Фронт",
-        "Наступление",
-        "Прорыв",
-        "Оборона",
-        "Область",
-        "▶ Начать",
-        "■ Остановить",
-        "Режим",
-        "К плану",
-        "Исключить",
-        "Следующий план",
-        "Удалить",
-        "Начало фронта",
-        "Конец фронта",
-        "Разделить фронт",
-        "Слить фронты",
-        "Резерв +",
-        "Резерв −",
-        "Удалить фронт",
-        "Изменить цель",
-        "Группа армий",
-        "Новый участок",
-    ];
-    let compact = screen_width() < 760.0;
-    let primary = [0usize, 1, 2, 3, 5, 6, 7, 11];
-    let cols = if compact { 3 } else { 9 };
-    let cell = (r.w - 8.0) / cols as f32;
-    let extra = advanced_bounds();
-    if view.plan_advanced {
-        ui::panel(extra.x, extra.y, extra.w, extra.h);
-    }
-    let visible: Vec<_> = primary
-        .into_iter()
-        .enumerate()
-        .map(|(slot, i)| {
-            (
-                i,
-                Rect::new(
-                    r.x + 4.0 + (slot % cols) as f32 * cell,
-                    r.y + 3.0 + (slot / cols) as f32 * 52.0,
-                    cell - 3.0,
-                    48.0,
-                ),
-            )
-        })
-        .chain(
-            (0..actions.len())
-                .filter(|i| view.plan_advanced && !primary.contains(i))
-                .enumerate()
-                .map(|(slot, i)| {
-                    let cw = (extra.w - 12.0) / 3.0;
-                    (
-                        i,
-                        Rect::new(
-                            extra.x + 5.0 + (slot % 3) as f32 * cw,
-                            extra.y + 5.0 + (slot / 3) as f32 * 36.0,
-                            cw - 4.0,
-                            30.0,
-                        ),
-                    )
-                }),
-        )
-        .collect();
-    for (i, b) in visible {
-        let tool = match i {
-            0 => Some(Tool::Front),
-            1 => Some(Tool::Offensive),
-            2 => Some(Tool::Spearhead),
-            3 => Some(Tool::Fallback),
-            4 => Some(Tool::AreaDefense),
-            12 => Some(Tool::EditStart),
-            13 => Some(Tool::EditEnd),
-            19 => Some(Tool::EditPlan),
-            11 => Some(Tool::DeleteOrder),
-            _ => None,
-        };
-        let mode = view
-            .selected_plan
-            .and_then(|id| w.plans.plans.get(&id))
-            .map(|p| p.mode.label())
-            .unwrap_or("Режим");
-        let title = if i == 7 { mode } else { actions[i] };
-        let active = (tool.is_some() && view.plan_tool == tool)
-            || (i == 5
-                && view
-                    .selected_plan
-                    .and_then(|id| w.plans.plans.get(&id))
-                    .is_some_and(|p| p.activation == crate::operations::Activation::Executing));
-        if !tool_button(title, b, active, tap) {
-            continue;
-        }
-        if let Some(tool) = tool {
-            begin_tool(view, w, tag, tool);
-            continue;
-        }
-        let result = match i {
-            21 => {
-                view.cancel_tool();
-                begin_tool(view, w, tag, Tool::Front);
-                view.draw_new_front = true;
-                Ok(())
-            }
-            20 => {
-                if w.command.armies[&army].group.is_some() {
-                    view.group_orders = !view.group_orders;
-                    Ok(())
-                } else {
-                    Err("Сначала включите армию в группу".into())
-                }
-            }
-            5 | 6 => view
-                .selected_plan
-                .ok_or_else(|| "Сначала нарисуйте план".into())
-                .and_then(|id| w.plans.activate(tag, id, i == 5)),
-            7 => view
-                .selected_plan
-                .ok_or_else(|| "Выберите план".into())
-                .map(|id| {
-                    let p = w.plans.plans.get_mut(&id).unwrap();
-                    p.mode = p.mode.next();
-                    p.last_review = 0;
-                }),
-            8 => {
-                let ids: Vec<_> = view.selected.iter().copied().collect();
-                w.resume_plans(tag, &ids)
-            }
-            9 => {
-                let ids: Vec<_> = view.selected.iter().copied().collect();
-                w.detach_plans(tag, &ids)
-            }
-            10 => {
-                if !plans.is_empty() {
-                    let at = view
-                        .selected_plan
-                        .and_then(|id| plans.iter().position(|p| *p == id))
-                        .unwrap_or(0);
-                    view.selected_plan = Some(plans[(at + 1) % plans.len()]);
-                }
-                Ok(())
-            }
-            11 => view
-                .selected_plan
-                .ok_or_else(|| "Выберите план".into())
-                .and_then(|id| w.delete_plan(tag, id)),
-            14 => view
-                .selected_front
-                .ok_or_else(|| "Выберите фронт".into())
-                .and_then(|id| {
-                    w.fronts
-                        .split(tag, id, w.fronts.fronts[&id].edges.len() / 2)
-                        .map(|_| ())
-                }),
-            15 => view
-                .selected_front
-                .zip(
-                    fronts
-                        .iter()
-                        .copied()
-                        .find(|id| Some(*id) != view.selected_front),
-                )
-                .ok_or_else(|| "Нужны два фронта".into())
-                .and_then(|(a, b)| w.merge_fronts(world, tag, a, b)),
-            16 | 17 => view
-                .selected_front
-                .ok_or_else(|| "Выберите фронт".into())
-                .map(|id| {
-                    let f = w.fronts.fronts.get_mut(&id).unwrap();
-                    f.reserve_count = if i == 16 {
-                        (f.reserve_count + 1).min(f.assigned_divisions.len())
-                    } else {
-                        f.reserve_count.saturating_sub(1)
-                    };
-                    f.command_revision = u64::MAX;
-                }),
-            18 => view
-                .selected_front
-                .ok_or_else(|| "Выберите фронт".into())
-                .and_then(|id| w.delete_front(tag, id)),
-            _ => Ok(()),
-        };
-        view.notice = result.map_or_else(|e| e, |_| "Приказ обновлён".into());
-    }
-    if tool_button(
-        "Ещё ▴",
-        Rect::new(
-            r.x + 4.0 + (8 % cols) as f32 * cell,
-            r.y + 3.0 + (8 / cols) as f32 * 52.0,
-            cell - 3.0,
-            48.0,
-        ),
-        view.plan_advanced,
-        tap,
-    ) {
-        view.plan_advanced = !view.plan_advanced;
-    }
-    let mut status = if let Some(p) = view.selected_plan.and_then(|id| w.plans.plans.get(&id)) {
-        format!(
-            "План #{} · {} · {} · цель {:.0}% · подготовка {:.0}% · {}",
-            p.id,
-            p.order_type.label(),
-            p.activation.label(),
-            p.progress * 100.0,
-            p.preparation * 100.0,
-            p.status
-        )
-    } else {
-        view.notice.clone()
-    };
-    if paused {
-        status = format!("ПАУЗА · Space для хода времени · {status}");
-    }
-    draw_rectangle(r.x, r.y - 42.0, r.w, 42.0, ui::BASE);
-    ui::label(
-        &view.notice,
-        Rect::new(r.x + 6.0, r.y - 40.0, r.w - 12.0, 18.0),
-        11.0,
-        ui::TEXT,
-    );
-    ui::label(
-        &status,
-        Rect::new(r.x + 6.0, r.y - 20.0, r.w - 12.0, 19.0),
-        11.0,
-        ui::GOLD,
-    );
-    ui::tooltip(Rect::new(r.x, r.y - 22.0, r.w, 22.0), "План армии", &status);
 }
 
 fn point_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {

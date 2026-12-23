@@ -21,6 +21,7 @@ mod construction_map;
 mod construction_ui;
 mod division_designer_ui;
 mod division_icons;
+mod egui_orders;
 mod egui_shell;
 mod egui_theme;
 mod logistics;
@@ -2959,7 +2960,9 @@ fn draw_map_viewer(
     hud.orders_layout = army_view.orders_visible();
     if army_view.orders_enabled {
         if let Some(tag) = player_country {
-            battle_plan_ui::draw_toolbar(world, tag, military, army_view, game.paused);
+            vulkan::ui::draw(|ctx| {
+                crate::egui_orders::draw(ctx, army_view, military, world, tag)
+            });
         }
     }
     hud.reconcile(construction_view, production_view, research_view, army_view);
