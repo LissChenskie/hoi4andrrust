@@ -9,7 +9,7 @@ use crate::{
     world::World,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Line {
@@ -633,6 +633,7 @@ impl NavalState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use crate::{
         military_model::{CountryArmy, EquipmentDefinition},
         naval_warfare::{NavalShip, NavalTaskForce},

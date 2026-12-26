@@ -1,6 +1,6 @@
 //! Map tools use the physical border geometry already stored in MapGraph.
 use crate::{
-    army_ui::ArmyView, frontline::FrontEdge, hoi_ui as ui, map_graph::MapPosition,
+    army_ui::ArmyView, frontline::FrontEdge, map_graph::MapPosition,
     warfare::Warfare, world::World,
 };
 use vulkan::prelude::*;
@@ -282,11 +282,6 @@ pub fn begin_tool(view: &mut ArmyView, w: &mut Warfare, tag: &str, tool: Tool) {
     }
     .into();
 }
-fn tool_button(text: &str, rect: Rect, active: bool, tap: Option<Vec2>) -> bool {
-    let _ = ui::small_button(text, rect, active);
-    tap.is_some_and(|p| rect.contains(p)) && ui::inside(rect)
-}
-
 fn point_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     let d = b - a;
     let t = if d.length_squared() > 0.0 {
@@ -522,49 +517,6 @@ fn inland_pointer(
         }
     }
 }
-pub fn draw_map(
-    world: &World,
-    w: &Warfare,
-    view: &mut ArmyView,
-    tag: Option<&str>,
-    source: Rect,
-    area: Rect,
-    paused: bool,
-) {
-    if let Some(tag) = tag {
-        crate::battle_plan_render::draw(world, w, view, tag, source, area, get_time(), paused);
-    }
-    let project = |x: u32, y: u32| {
-        vec2(
-            area.x + (x as f32 - source.x) / source.w * area.w,
-            area.y + (y as f32 - source.y) / source.h * area.h,
-        )
-    };
-    let _clip = ui::clip(area);
-    for edge in view.front_preview.iter().copied().chain(view.front_hover) {
-        for s in world
-            .geography
-            .border_segments
-            .get(&edge.key())
-            .into_iter()
-            .flatten()
-        {
-            let a = project(s[0], s[1]);
-            let b = project(s[2], s[3]);
-            draw_line(a.x, a.y, b.x, b.y, 6.0, BLACK);
-            draw_line(a.x, a.y, b.x, b.y, 3.0, WHITE);
-        }
-    }
-    for p in view.line_preview.windows(2) {
-        if let Some((a, b)) = crate::army_controls::project(world, p[0], source, area)
-            .zip(crate::army_controls::project(world, p[1], source, area))
-        {
-            draw_line(a.x, a.y, b.x, b.y, 8.0, BLACK);
-            draw_line(a.x, a.y, b.x, b.y, 4.0, WHITE);
-        }
-    }
-}
-
 pub fn choose_order(
     view: &mut ArmyView,
     w: &mut Warfare,

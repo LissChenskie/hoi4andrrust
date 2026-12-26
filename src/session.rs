@@ -751,7 +751,7 @@ impl GameSession {
         self.military.replenish(&mut self.production);
         drop(_p);
         drop(phase);
-        let phase = crate::frame_profiler::phase("sim.day.construction");
+        let _phase = crate::frame_profiler::phase("sim.day.construction");
         for tag in &tags {
             let effective = buildings.for_research(self.research.country(tag), catalogue);
             let modifiers = ConstructionModifiers::from_research(self.research.country(tag));

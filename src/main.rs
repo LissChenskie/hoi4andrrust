@@ -1,6 +1,8 @@
 // Android loads the game as a shared library launched by NativeActivity:
 // `android_main` is the entry symbol, so the binary needs no Rust `main`.
 #![cfg_attr(target_os = "android", no_main)]
+// Simulation/model APIs and view fields retained for tests and future stages.
+#![allow(dead_code)]
 
 mod air_warfare;
 mod army_command_ui;
@@ -15,14 +17,30 @@ mod combat_modifiers;
 mod combat_rules;
 mod command;
 mod command_abilities;
-mod command_bar;
 mod construction;
 mod construction_map;
 mod construction_ui;
 mod division_designer_ui;
-mod division_icons;
+mod egui_army;
+mod egui_battle;
+mod egui_battle_plans;
+mod egui_army_command;
+mod egui_common;
+mod egui_construction;
+mod egui_counters;
+mod egui_division_designer;
+mod egui_focus;
+mod egui_menu;
+mod egui_minimap;
+mod egui_mobile_army;
 mod egui_orders;
+mod egui_panel;
+mod egui_peace;
+mod egui_production;
+mod egui_recruitment;
+mod egui_research;
 mod egui_shell;
+mod egui_war;
 mod egui_theme;
 mod logistics;
 mod mobile_army_ui;
@@ -57,7 +75,6 @@ mod peace_ui;
 mod production;
 mod production_ui;
 mod recruitment;
-mod recruitment_ui;
 mod resource_economy;
 mod trade_routes;
 pub use hoi4_mobile::pdx;
@@ -83,7 +100,6 @@ mod scenario;
 mod session;
 mod spatial_grid;
 mod state;
-mod ui_icons;
 mod ui_layout;
 mod war_overview_ui;
 mod warfare;
@@ -1499,72 +1515,7 @@ fn window_conf() -> Conf {
     }
 }
 
-fn draw_time_controls(game: &GameState, _date_label: &str) -> (bool, Option<u8>) {
-    let r = ui_layout::Layout::current().time();
-    draw_rectangle(r.x, r.y, r.w, r.h, hoi_ui::BASE);
-    let date = Rect::new(r.x + 4.0, r.y + 2.0, r.w - 82.0, r.h - 4.0);
-    let months = [
-        "янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек",
-    ];
-    let month = months
-        .get(game.date.month.saturating_sub(1) as usize)
-        .unwrap_or(&"—");
-    hoi_ui::label(
-        &format!("{} {} {}", game.date.day, month, game.date.year),
-        Rect::new(date.x, date.y, date.w, 17.0),
-        12.0,
-        hoi_ui::TEXT,
-    );
-    hoi_ui::label(
-        &format!(
-            "{:02}:00  {}",
-            game.hour,
-            if game.paused { "ПАУЗА" } else { "" }
-        ),
-        Rect::new(date.x, date.y + 15.0, date.w, 15.0),
-        10.0,
-        hoi_ui::GOLD,
-    );
-    hoi_ui::tooltip(
-        date,
-        "Время · Пробел",
-        "Нажмите на дату, чтобы поставить игру на паузу или продолжить.",
-    );
-    let pause = hoi_ui::inside(date) && is_mouse_button_pressed(MouseButton::Left);
-    let mut speed = None;
-    for n in 1..=5 {
-        let b = Rect::new(
-            r.right() - 78.0 + (n - 1) as f32 * 15.0,
-            r.y + 5.0,
-            12.0,
-            r.h - 9.0,
-        );
-        let color = if n <= game.speed {
-            if game.paused {
-                hoi_ui::GOLD
-            } else {
-                hoi_ui::GREEN
-            }
-        } else {
-            hoi_ui::EDGE
-        };
-        draw_rectangle(b.x, b.y, b.w, b.h, color);
-        draw_rectangle_lines(b.x, b.y, b.w, b.h, 1.0, hoi_ui::BASE);
-        hoi_ui::tooltip(
-            b,
-            &format!("Скорость {n} · {n}"),
-            "Выбрать скорость и продолжить симуляцию.",
-        );
-        if hoi_ui::inside(b) && is_mouse_button_pressed(MouseButton::Left) {
-            speed = Some(n);
-        }
-    }
-    (pause, speed)
-}
 
-fn button(label: &str, x: f32, y: f32, width: f32, height: f32) -> bool {
-    hoi_ui::small_button(label, Rect::new(x, y, width, height), false)
-}
 
 fn draw_background() {
     clear_background(hoi_ui::BASE);
@@ -1594,120 +1545,6 @@ fn draw_background() {
         }
     }
     draw_rectangle(0.0, 0.0, screen_width(), 4.0, hoi_ui::GOLD);
-}
-
-fn draw_loading(stage: &str, progress: f32) {
-    draw_background();
-    let x = (screen_width() - 440.0).max(32.0) * 0.5;
-    draw_ui_text("HOI4 MOBILE", x, screen_height() * 0.4, 36.0, hoi_ui::GOLD);
-    hoi_ui::label(
-        stage,
-        Rect::new(
-            x,
-            screen_height() * 0.4 + 24.0,
-            (screen_width() - 2.0 * x).max(1.0),
-            30.0,
-        ),
-        14.0,
-        hoi_ui::TEXT,
-    );
-    hoi_ui::progress_bar(
-        Rect::new(
-            x,
-            screen_height() * 0.4 + 76.0,
-            (screen_width() - 2.0 * x).min(440.0),
-            10.0,
-        ),
-        progress,
-    );
-}
-
-fn draw_main_menu(
-    map: Option<&ProvinceMap>,
-    can_continue: bool,
-    date: game::GameDate,
-    load: &mut bool,
-) -> Screen {
-    draw_background();
-    let compact = screen_width() < 760.0;
-    if let Some(map) = map {
-        draw_texture_ex(
-            &map.political_texture,
-            0.0,
-            0.0,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(vec2(screen_width(), screen_height())),
-                ..Default::default()
-            },
-        );
-        draw_rectangle(
-            0.0,
-            0.0,
-            screen_width(),
-            screen_height(),
-            Color::new(0.02, 0.035, 0.04, 0.77),
-        );
-    }
-    let x = if compact { 22.0 } else { 72.0 };
-    let width = if compact {
-        (screen_width() - 44.0).min(360.0)
-    } else {
-        350.0
-    };
-    draw_ui_text(
-        "HOI4 MOBILE",
-        x,
-        if compact { 96.0 } else { 112.0 },
-        if compact { 37.0 } else { 51.0 },
-        hoi_ui::GOLD,
-    );
-    draw_ui_text(
-        "ГЛОБАЛЬНАЯ СТРАТЕГИЯ",
-        x + 3.0,
-        if compact { 127.0 } else { 151.0 },
-        16.0,
-        hoi_ui::TEXT,
-    );
-    let y = if compact { 167.0 } else { 198.0 };
-    hoi_ui::panel(x - 10.0, y - 12.0, width + 20.0, 320.0);
-    if button("Одиночная игра", x, y, width, 45.0) {
-        return Screen::CountrySelect;
-    }
-    if can_continue {
-        if button("Продолжить кампанию", x, y + 55.0, width, 45.0) {
-            return Screen::MapViewer;
-        }
-    } else {
-        hoi_ui::disabled(
-            "Продолжить кампанию",
-            Rect::new(x, y + 55.0, width, 45.0),
-            "Кампания ещё не начата. Выберите страну в одиночной игре.",
-        );
-    }
-    hoi_ui::disabled("Сетевая игра (не реализована)", Rect::new(x, y + 110.0, width, 45.0), "Мультиплеер пока не подключён.");
-    if button("Настройки", x, y + 165.0, width, 45.0) {
-        return Screen::Settings;
-    }
-    if button("Загрузить сохранение", x, y + 220.0, width, 45.0) {
-        *load = true;
-        return Screen::MapViewer;
-    }
-    draw_ui_text(
-        &format!("{} · КАМПАНИЯ", date.year),
-        x,
-        screen_height() - 54.0,
-        16.0,
-        hoi_ui::GOLD,
-    );
-    draw_ui_text(
-        "Независимый прототип · Rust / Android",
-        x,
-        screen_height() - 28.0,
-        12.0,
-        hoi_ui::MUTED,
-    );
-    Screen::MainMenu
 }
 
 fn country_display_name(tag: &str) -> &str {
@@ -1761,266 +1598,6 @@ fn ordered_country_tags(world: &World) -> Vec<String> {
     tags
 }
 
-fn draw_country_select(
-    world: &World,
-    military: &warfare::Warfare,
-    map: Option<&ProvinceMap>,
-    selected_country: &mut Option<String>,
-    page: &mut usize,
-    date: &mut game::GameDate,
-    bookmarks: &[game::GameDate],
-    load_error: &str,
-    retry_requested: &mut bool,
-) -> Screen {
-    draw_background();
-    if let Some(map) = map {
-        draw_texture_ex(
-            &map.political_texture,
-            0.0,
-            0.0,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(vec2(screen_width(), screen_height())),
-                ..Default::default()
-            },
-        );
-        draw_rectangle(
-            0.0,
-            0.0,
-            screen_width(),
-            screen_height(),
-            Color::new(0.02, 0.035, 0.04, 0.73),
-        );
-    }
-    let compact = screen_width() < 760.0;
-    let width = screen_width();
-    let height = screen_height();
-    draw_ui_text("ВЫБОР СТРАНЫ", 24.0, 42.0, 26.0, hoi_ui::GOLD);
-    if button("Назад", width - 108.0, 15.0, 86.0, 31.0) || is_key_pressed(KeyCode::Escape) {
-        return Screen::MainMenu;
-    }
-    hoi_ui::section("СЦЕНАРИЙ", 24.0, 61.0, width - 225.0);
-    let dates: Vec<_> = bookmarks
-        .iter()
-        .filter(|d| matches!(d.year, 1936 | 1939))
-        .copied()
-        .collect();
-    if hoi_ui::small_button(
-        &format!("{} ▸", date.display()),
-        Rect::new(width - 192.0, 58.0, 168.0, 28.0),
-        false,
-    ) && dates.len() > 1
-    {
-        let next = dates
-            .iter()
-            .position(|d| d == date)
-            .map_or(0, |i| (i + 1) % dates.len());
-        *date = dates[next];
-    }
-    let tags = ordered_country_tags(world);
-    if tags.is_empty() || !load_error.is_empty() {
-        let card_width = (width - 32.0).min(800.0);
-        let card = Rect::new(
-            (width - card_width) * 0.5,
-            106.0,
-            card_width,
-            (height - 132.0).clamp(150.0, 300.0),
-        );
-        hoi_ui::panel(card.x, card.y, card.w, card.h);
-        hoi_ui::label(
-            if load_error.is_empty() {
-                "Страны не найдены"
-            } else {
-                "Не удалось загрузить карту"
-            },
-            Rect::new(card.x + 16.0, card.y + 15.0, card.w - 32.0, 30.0),
-            if card.w < 420.0 { 18.0 } else { 20.0 },
-            hoi_ui::GOLD,
-        );
-        hoi_ui::paragraph(
-            if load_error.is_empty() {
-                "В данных выбранного сценария нет стран."
-            } else {
-                load_error
-            },
-            Rect::new(
-                card.x + 16.0,
-                card.y + 62.0,
-                card.w - 32.0,
-                (card.h - 128.0).max(22.0),
-            ),
-            15.0,
-            hoi_ui::TEXT,
-        );
-        if hoi_ui::small_button(
-            "Повторить загрузку",
-            Rect::new(
-                card.x + 16.0,
-                card.bottom() - 52.0,
-                (card.w - 32.0).min(260.0),
-                34.0,
-            ),
-            false,
-        ) {
-            *retry_requested = true;
-        }
-        return Screen::CountrySelect;
-    }
-    if !selected_country.as_ref().is_some_and(|t| tags.contains(t)) {
-        *selected_country = tags.first().cloned();
-    }
-    let grid_width = if compact { width - 32.0 } else { width - 390.0 };
-    let cols = if compact { 2 } else { 3 };
-    let rows = if compact { 3 } else { 4 };
-    let per = cols * rows;
-    let pages = tags.len().div_ceil(per);
-    *page = (*page).min(pages - 1);
-    let cw = (grid_width - 12.0 * (cols - 1) as f32) / cols as f32;
-    let ch = if compact { 56.0 } else { 74.0 };
-    for (slot, tag) in tags.iter().skip(*page * per).take(per).enumerate() {
-        let r = Rect::new(
-            16.0 + (slot % cols) as f32 * (cw + 12.0),
-            106.0 + (slot / cols) as f32 * (ch + 10.0),
-            cw,
-            ch,
-        );
-        let chosen = selected_country.as_deref() == Some(tag);
-        hoi_ui::row_bg(r, chosen, slot % 2 == 1);
-        hoi_ui::flag(tag, Rect::new(r.x + 9.0, r.y + 12.0, 47.0, 30.0));
-        hoi_ui::label(
-            country_display_name(tag),
-            Rect::new(r.x + 67.0, r.y + 12.0, cw - 74.0, 26.0),
-            if compact { 12.0 } else { 15.0 },
-            hoi_ui::TEXT,
-        );
-        if !compact {
-            hoi_ui::label(
-                tag,
-                Rect::new(r.x + 67.0, r.y + 40.0, cw - 74.0, 18.0),
-                11.0,
-                hoi_ui::MUTED,
-            );
-        }
-        if hoi_ui::inside(r) && is_mouse_button_pressed(MouseButton::Left) {
-            *selected_country = Some(tag.clone());
-        }
-    }
-    let py = 106.0 + rows as f32 * (ch + 10.0) + 6.0;
-    if button("◀", 16.0, py, 38.0, 28.0) {
-        *page = page.saturating_sub(1);
-    }
-    hoi_ui::label(
-        &format!("{} / {pages}", *page + 1),
-        Rect::new(65.0, py + 4.0, 80.0, 22.0),
-        13.0,
-        hoi_ui::TEXT,
-    );
-    if button("▶", grid_width - 22.0, py, 38.0, 28.0) {
-        *page = (*page + 1).min(pages - 1);
-    }
-    let info = if compact {
-        Rect::new(
-            16.0,
-            py + 42.0,
-            width - 32.0,
-            (height - py - 126.0).min(245.0),
-        )
-    } else {
-        Rect::new(width - 350.0, 106.0, 325.0, height - 212.0)
-    };
-    hoi_ui::panel(info.x, info.y, info.w, info.h);
-    let tag = selected_country.as_deref().unwrap_or("");
-    let economy = world.country_economy(tag).unwrap_or_default();
-    hoi_ui::header(
-        info.x + 4.0,
-        info.y + 4.0,
-        info.w - 8.0,
-        country_display_name(tag),
-    );
-    let n = military
-        .divisions
-        .values()
-        .filter(|d| d.country == tag && !d.destroyed)
-        .count();
-    hoi_ui::flag(tag, Rect::new(info.x + 14.0, info.y + 51.0, 63.0, 40.0));
-    hoi_ui::label(
-        &format!(
-            "Дивизии: {} · Регионы: {}",
-            if n == 0
-                && military
-                    .countries
-                    .get(tag)
-                    .is_some_and(|a| !a.history_errors.is_empty())
-            {
-                "ошибка загрузки".into()
-            } else {
-                n.to_string()
-            },
-            economy.states
-        ),
-        Rect::new(info.x + 92.0, info.y + 56.0, info.w - 103.0, 30.0),
-        13.0,
-        hoi_ui::GOLD,
-    );
-    if let Some(army) = military
-        .countries
-        .get(tag)
-        .filter(|a| !a.history_errors.is_empty())
-    {
-        hoi_ui::tooltip(
-            Rect::new(info.x + 92.0, info.y + 56.0, info.w - 103.0, 30.0),
-            "Ошибка загрузки армии",
-            &format!(
-                "{}\nПодробности: data/hoi4/military-import-report.json",
-                army.history_errors.join("\n")
-            ),
-        );
-    }
-    hoi_ui::label(
-        &format!(
-            "Фабрики {}   Заводы {}   Верфи {}",
-            economy.civilian_factories, economy.military_factories, economy.dockyards
-        ),
-        Rect::new(info.x + 14.0, info.y + 106.0, info.w - 28.0, 24.0),
-        13.0,
-        hoi_ui::TEXT,
-    );
-    if info.h > 210.0 {
-        hoi_ui::section(
-            "ЛИДЕР И ПРАВИТЕЛЬСТВО",
-            info.x + 11.0,
-            info.y + 148.0,
-            info.w - 22.0,
-        );
-        ui_icons::draw(
-            ui_icons::Icon::Officer,
-            Rect::new(info.x + 22.0, info.y + 184.0, 58.0, 75.0),
-            hoi_ui::MUTED,
-        );
-        hoi_ui::label(
-            "Политическая система",
-            Rect::new(info.x + 100.0, info.y + 187.0, info.w - 115.0, 22.0),
-            13.0,
-            hoi_ui::TEXT,
-        );
-        hoi_ui::label(
-            "Н/Д",
-            Rect::new(info.x + 100.0, info.y + 215.0, info.w - 115.0, 20.0),
-            11.0,
-            hoi_ui::GOLD,
-        );
-        if info.h > 340.0 {
-            hoi_ui::label("Исторические национальные фокусы: загружаются из common/national_focus", Rect::new(info.x + 14.0, info.bottom() - 91.0, info.w - 28.0, 20.0), 11.0, hoi_ui::MUTED);
-            hoi_ui::label("Сложность: стандартная", Rect::new(info.x + 14.0, info.bottom() - 49.0, info.w - 28.0, 20.0), 11.0, hoi_ui::MUTED);
-        }
-    }
-    let bw = if compact { width - 32.0 } else { 300.0 };
-    if button("НАЧАТЬ ИГРУ", (width - bw) * 0.5, height - 78.0, bw, 48.0) {
-        return Screen::MapViewer;
-    }
-    Screen::CountrySelect
-}
-
 fn map_view_rect(_map: &ProvinceMap, _placing: bool) -> Rect {
     Rect::new(0.0, 0.0, screen_width(), screen_height())
 }
@@ -2042,7 +1619,7 @@ fn province_inspector_bounds(
     {
         return None;
     }
-    Some(campaign_ui::state_bounds())
+    Some(crate::egui_panel::state_bounds())
 }
 
 fn handle_hud_action(
@@ -2060,6 +1637,7 @@ fn handle_hud_action(
 ) {
     use campaign_ui::{Action, Panel};
     match action {
+        Action::CloseState => {}
         Action::Open(panel) => {
             hud.toggle(panel, construction, production, research, army);
             if panel == Panel::Construction {
@@ -2508,36 +2086,43 @@ fn draw_map_viewer(
         }
         {
             let _p = frame_profiler::phase("draw.battle_plans");
-            battle_plan_ui::draw_map(
-                world,
-                military,
-                army_view,
-                player_country,
-                source_rect,
-                rect,
-                game.paused,
-            );
+            vulkan::ui::draw(|ctx| {
+                crate::egui_battle_plans::draw(
+                    ctx,
+                    world,
+                    military,
+                    army_view,
+                    player_country,
+                    source_rect,
+                    rect,
+                    game.paused,
+                );
+            });
         }
         {
             let _p = frame_profiler::phase("draw.counters");
-            army_ui::draw_counters(
-                world,
-                military,
-                player_country,
-                army_view,
-                source_rect,
-                rect,
-                hud.blocked(mouse)
-                    || army_ui::is_over_panel(mouse, army_view)
-                    || province_inspector_bounds(
-                        selected.is_some(),
-                        construction_view.open,
-                        production_view.open,
-                        research_view.open,
-                        army_view,
-                    )
-                    .is_some_and(|r| r.contains(mouse)),
-            );
+            let blocked = hud.blocked(mouse)
+                || army_ui::is_over_panel(mouse, army_view)
+                || province_inspector_bounds(
+                    selected.is_some(),
+                    construction_view.open,
+                    production_view.open,
+                    research_view.open,
+                    army_view,
+                )
+                .is_some_and(|r| r.contains(mouse));
+            vulkan::ui::draw(|ctx| {
+                crate::egui_counters::draw_counters(
+                    ctx,
+                    world,
+                    military,
+                    player_country,
+                    army_view,
+                    source_rect,
+                    rect,
+                    blocked,
+                );
+            });
         }
         {
             let _p = frame_profiler::phase("draw.map_labels");
@@ -2730,15 +2315,7 @@ fn draw_map_viewer(
                                 let ty = (mouse_y + 15.0)
                                     .min(screen_height() - tooltip_h - 8.0)
                                     .max(5.0);
-                                hoi_ui::panel(tx, ty, tooltip_w, tooltip_h);
                                 let name = state.name.as_deref().unwrap_or("Регион без названия");
-                                draw_ui_text(
-                                    &name.chars().take(27).collect::<String>(),
-                                    tx + 8.0,
-                                    ty + 19.0,
-                                    14.0,
-                                    hoi_ui::GOLD,
-                                );
                                 let building = construction_view.selected_building;
                                 let built = building.built_count(state.economy);
                                 let pending = construction_queue.get(&state_id).map_or(0, |q| {
@@ -2754,18 +2331,16 @@ fn draw_map_viewer(
                                 } else {
                                     "Регион принадлежит другой стране".to_owned()
                                 };
-                                draw_ui_text(&details, tx + 8.0, ty + 40.0, 11.0, hoi_ui::TEXT);
-                                draw_ui_text(
-                                    if capacity.eligible && capacity.free > 0 {
-                                        "Нажмите для добавления постройки"
-                                    } else {
-                                        "Строительство здесь недоступно"
-                                    },
-                                    tx + 8.0,
-                                    ty + 60.0,
-                                    11.0,
-                                    hoi_ui::MUTED,
-                                );
+                                let hint = if capacity.eligible && capacity.free > 0 {
+                                    "Нажмите для добавления постройки"
+                                } else {
+                                    "Строительство здесь недоступно"
+                                };
+                                vulkan::ui::draw(|ctx| {
+                                    crate::egui_construction::draw_placement_tooltip(
+                                        ctx, tx, ty, name, &details, hint,
+                                    );
+                                });
                             }
                         }
                     }
@@ -2796,25 +2371,32 @@ fn draw_map_viewer(
             );
         }
     } else {
-        hoi_ui::label(
-            "Карта не загружена",
-            Rect::new(30.0, 160.0, 500.0, 36.0),
-            24.0,
-            hoi_ui::GOLD,
-        );
-        hoi_ui::label(
-            load_error,
-            Rect::new(30.0, 205.0, screen_width() - 60.0, 28.0),
-            14.0,
-            hoi_ui::TEXT,
-        );
+        vulkan::ui::draw(|ctx| {
+            let r = Rect::new(30.0, 150.0, (screen_width() - 60.0).max(1.0), 100.0);
+            crate::egui_panel::show_area(ctx, "egui:map:load_error", r, |ui| {
+                let o = ui.cursor().min;
+                ui.painter().text(
+                    o + vulkan::egui::vec2(0.0, 0.0),
+                    vulkan::egui::Align2::LEFT_TOP,
+                    "Карта не загружена",
+                    vulkan::egui::FontId::proportional(24.0),
+                    crate::egui_panel::gold(),
+                );
+                ui.painter().text(
+                    o + vulkan::egui::vec2(0.0, 42.0),
+                    vulkan::egui::Align2::LEFT_TOP,
+                    load_error,
+                    vulkan::egui::FontId::proportional(14.0),
+                    crate::egui_panel::text_color(),
+                );
+            });
+        });
     }
     let mode = map.as_deref().map_or(0, |m| match m.map_mode {
         MapMode::Political => 0,
         MapMode::Resources => 1,
         MapMode::Terrain => 2,
     });
-    hoi_ui::block_input(hud.menu || hud.detail.is_some() || hud.map_palette);
     let actions = vulkan::ui::draw(|ctx| {
         crate::egui_shell::draw(ctx, hud, world, player_country, military)
     });
@@ -2839,13 +2421,13 @@ fn draw_map_viewer(
     );
     if hud.active.is_none() && army_view.selected.is_empty() && !army_view.deployment_pick {
         if let Some((province, _, _, _)) = *selected {
-            let close = campaign_ui::state_bounds();
-            let actions = campaign_ui::draw_state(hud, world, military, peace, province);
-            if hoi_ui::small_button(
-                "×",
-                Rect::new(close.right() - 34.0, close.y + 7.0, 26.0, 24.0),
-                false,
-            ) {
+            let actions = vulkan::ui::draw(|ctx| {
+                crate::egui_panel::draw_state(ctx, hud, world, military, peace, province)
+            });
+            if actions
+                .iter()
+                .any(|a| matches!(a, campaign_ui::Action::CloseState))
+            {
                 *selected = None;
                 if let Some(m) = map.as_deref_mut() {
                     m.highlighted_state_texture = None;
@@ -2868,15 +2450,18 @@ fn draw_map_viewer(
             }
         }
     }
-    let actions = campaign_ui::draw_panel(
-        hud,
-        world,
-        player_country,
-        military,
-        production_state,
-        resource_state,
-        selected.map(|p| p.0),
-    );
+    let actions = vulkan::ui::draw(|ctx| {
+        crate::egui_panel::draw_panel(
+            ctx,
+            hud,
+            world,
+            player_country,
+            military,
+            production_state,
+            resource_state,
+            selected.map(|p| p.0),
+        )
+    });
     for action in actions {
         handle_hud_action(
             action,
@@ -2893,51 +2478,63 @@ fn draw_map_viewer(
         );
     }
     if construction_view.open {
-        construction_ui::draw(
-            Some(world),
-            player_country,
-            construction_queue,
-            construction_priority,
-            construction_order,
-            building_rules,
-            construction_policy,
-            law_preset,
-            construction_notice,
-            construction_view,
-            game_date,
-            &research_construction_modifiers,
-        );
+        vulkan::ui::draw(|ctx| {
+            crate::egui_construction::draw(
+                ctx,
+                Some(world),
+                player_country,
+                construction_queue,
+                construction_priority,
+                construction_order,
+                building_rules,
+                construction_policy,
+                law_preset,
+                construction_notice,
+                construction_view,
+                game_date,
+                &research_construction_modifiers,
+            )
+        });
     }
     if production_view.open {
-        production_ui::draw(
-            Some(world),
-            player_country,
-            production_state,
-            production_view,
-            production_rules,
-            military,
-            resource_state,
-        );
+        vulkan::ui::draw(|ctx| {
+            crate::egui_production::draw(
+                ctx,
+                Some(world),
+                player_country,
+                production_state,
+                production_view,
+                production_rules,
+                military,
+                resource_state,
+            )
+        });
     }
     if research_view.open {
-        research_ui::draw(
-            player_country,
-            research_world,
-            research_catalogue,
-            research_rules,
-            game_date,
-            research_view,
-        );
+        vulkan::ui::draw(|ctx| {
+            crate::egui_research::draw(
+                ctx,
+                player_country,
+                research_world,
+                research_catalogue,
+                research_rules,
+                game_date,
+                research_view,
+            )
+        });
     }
-    army_ui::draw(
-        world,
-        player_country,
-        military,
-        production_state,
-        production_rules,
-        selected.map(|p| p.0),
-        army_view,
-    );
+    vulkan::ui::draw(|ctx| {
+        crate::egui_army::draw(
+            ctx,
+            world,
+            player_country,
+            military,
+            production_state,
+            production_rules,
+            selected.map(|p| p.0),
+            army_view,
+        )
+    });
     if army_view.open
         && matches!(
             hud.active,
@@ -2952,7 +2549,9 @@ fn draw_map_viewer(
         hud.active = Some(army_view.navigation_panel());
     }
     if hud.active.is_none() {
-        army_ui::draw_selection(world, player_country, military, army_view);
+        vulkan::ui::draw(|ctx| {
+            crate::egui_army::draw_selection(ctx, world, player_country, military, army_view)
+        });
         if army_view.open {
             hud.active = Some(army_view.navigation_panel());
         }
@@ -2973,55 +2572,11 @@ fn draw_map_viewer(
     {
         if let Some(m) = map.as_deref_mut() {
             let r = hud.minimap_bounds();
-            hoi_ui::panel(r.x, r.y, r.w, r.h);
-            let inner = Rect::new(r.x + 4.0, r.y + 4.0, r.w - 8.0, r.h - 8.0);
-            draw_texture_ex(
-                &m.political_texture,
-                inner.x,
-                inner.y,
-                WHITE,
-                DrawTextureParams {
-                    dest_size: Some(vec2(inner.w, inner.h)),
-                    ..Default::default()
-                },
-            );
-            let source = m.source_rect();
-            draw_rectangle_lines(
-                inner.x + source.x / m.width as f32 * inner.w,
-                inner.y + source.y / m.height as f32 * inner.h,
-                source.w / m.width as f32 * inner.w,
-                source.h / m.height as f32 * inner.h,
-                1.0,
-                hoi_ui::TEXT,
-            );
-            hoi_ui::tooltip(
-                inner,
-                "Обзорная карта",
-                "Нажмите, чтобы переместить камеру.",
-            );
-            if hoi_ui::inside(inner)
-                && is_mouse_button_down(MouseButton::Left)
-                && !hud.menu
-                && hud.detail.is_none()
-            {
-                let mouse = vec2(mouse_position().0, mouse_position().1);
-                let point = vec2(
-                    (mouse.x - inner.x) / inner.w * m.width as f32,
-                    (mouse.y - inner.y) / inner.h * m.height as f32,
-                );
-                m.pan = map_camera::anchor_for_view(
-                    m.width as f32,
-                    m.height as f32,
-                    m.zoom,
-                    point,
-                    vec2(screen_width() * 0.5, screen_height() * 0.5),
-                    map_view_rect(m, false),
-                );
-                m.zoom_anchor = None;
-            }
+            let view_rect = map_view_rect(m, false);
+            vulkan::ui::draw(|ctx| crate::egui_minimap::draw(ctx, m, r, view_rect));
         }
     }
-    let (pause, speed) = draw_time_controls(game, &game.date.display());
+    let (pause, speed) = vulkan::ui::draw(|ctx| crate::egui_panel::draw_time_controls(ctx, game));
     if pause && !hud.menu && hud.detail.is_none() {
         game.toggle_pause();
     }
@@ -3031,8 +2586,7 @@ fn draw_map_viewer(
             game.paused = false;
         }
     }
-    hoi_ui::block_input(false);
-    let actions = campaign_ui::draw_map_palette(hud, mode);
+    let actions = vulkan::ui::draw(|ctx| crate::egui_panel::draw_map_palette(ctx, hud, mode));
     for action in actions {
         handle_hud_action(
             action,
@@ -3048,7 +2602,7 @@ fn draw_map_viewer(
             &mut map,
         );
     }
-    if let Some(action) = campaign_ui::draw_modal(hud) {
+    if let Some(action) = vulkan::ui::draw(|ctx| crate::egui_panel::draw_modal(ctx, hud)) {
         if matches!(action, campaign_ui::Action::MainMenu) {
             hud.menu = false;
             return Screen::MainMenu;
@@ -3070,48 +2624,6 @@ fn draw_map_viewer(
     Screen::MapViewer
 }
 
-fn draw_settings() -> Screen {
-    draw_background();
-    let width = screen_width();
-    let x = 20.0;
-    let w = (width - 40.0).min(660.0);
-    hoi_ui::panel(x, 28.0, w, (screen_height() - 106.0).max(360.0));
-    hoi_ui::header(x + 4.0, 32.0, w - 8.0, "НАСТРОЙКИ");
-    hoi_ui::section("ОТОБРАЖЕНИЕ", x + 12.0, 83.0, w - 24.0);
-    hoi_ui::label(
-        "Интерфейс автоматически подстраивается под размер окна.",
-        Rect::new(x + 18.0, 119.0, w - 36.0, 24.0),
-        13.0,
-        hoi_ui::TEXT,
-    );
-    hoi_ui::label("Звук: системный (настройка будет добавлена)", Rect::new(x + 15.0, 163.0, w - 30.0, 24.0), 13.0, hoi_ui::TEXT);
-    hoi_ui::label("Графика: Vulkan/wgpu, адаптивный интерфейс", Rect::new(x + 15.0, 198.0, w - 30.0, 24.0), 13.0, hoi_ui::TEXT);
-    hoi_ui::section("ЛОКАЛЬНЫЕ ДАННЫЕ", x + 12.0, 257.0, w - 24.0);
-    for (i, text) in [
-        "Данные игры: data/hoi4 рядом с Cargo.toml",
-        "Карта: map/provinces.bmp и map/definition.csv",
-        "Состав стран: common и history",
-        "Флаги: gfx/flags/*.tga (необязательно)",
-        "Автоматический выбор папки пока не реализован.",
-    ]
-    .iter()
-    .enumerate()
-    {
-        hoi_ui::label(
-            text,
-            Rect::new(x + 17.0, 296.0 + i as f32 * 30.0, w - 34.0, 25.0),
-            13.0,
-            hoi_ui::TEXT,
-        );
-    }
-    if button("Назад", 20.0, screen_height() - 61.0, 180.0, 38.0) || is_key_pressed(KeyCode::Escape)
-    {
-        Screen::MainMenu
-    } else {
-        Screen::Settings
-    }
-}
-
 #[cfg(not(target_os = "android"))]
 fn main() {
     vulkan::window::run(window_conf(), game_main());
@@ -3126,7 +2638,7 @@ pub fn android_main(app: vulkan::window::AndroidApp) {
 
 async fn game_main() {
     init_ui_font();
-    draw_loading("Загрузка определений и технологий…", 0.05);
+    vulkan::ui::draw(|ctx| crate::egui_menu::draw_loading(ctx, "Загрузка определений и технологий…", 0.05));
     next_frame().await;
     let mut screen = Screen::MainMenu;
     let mut selected: Option<(u32, [u8; 3], u32, u32)> = None;
@@ -3249,7 +2761,7 @@ async fn game_main() {
         }
         Ok(session)
     };
-    draw_loading("Импорт стран, карты и стартовых армий…", 0.4);
+    vulkan::ui::draw(|ctx| crate::egui_menu::draw_loading(ctx, "Импорт стран, карты и стартовых армий…", 0.4));
     next_frame().await;
     let (mut session, mut load_error) = match initial_start.and_then(|date| start_session(date)) {
         Ok(session) => (session, String::new()),
@@ -3257,7 +2769,7 @@ async fn game_main() {
     };
     production_rules =
         production::ProductionRules::from_defines(&session.military.catalogue.literal_defines);
-    draw_loading("Подготовка карты и интерфейса…", 0.85);
+    vulkan::ui::draw(|ctx| crate::egui_menu::draw_loading(ctx, "Подготовка карты и интерфейса…", 0.85));
     next_frame().await;
     let mut map = if session.world.geography.width > 0 {
         match ProvinceMap::load(&session.world) {
@@ -3280,31 +2792,57 @@ async fn game_main() {
             perf.toggle();
         }
         perf.begin_frame();
-        hoi_ui::begin_frame();
-        hoi_ui::block_input(false);
+        if !matches!(screen, Screen::MapViewer) {
+            draw_background();
+            if matches!(screen, Screen::MainMenu | Screen::CountrySelect) {
+                if let Some(map) = map.as_ref() {
+                    draw_texture_ex(
+                        &map.political_texture,
+                        0.0,
+                        0.0,
+                        WHITE,
+                        DrawTextureParams {
+                            dest_size: Some(vec2(screen_width(), screen_height())),
+                            ..Default::default()
+                        },
+                    );
+                    draw_rectangle(
+                        0.0,
+                        0.0,
+                        screen_width(),
+                        screen_height(),
+                        Color::new(0.02, 0.035, 0.04, 0.75),
+                    );
+                }
+            }
+        }
         let next_screen = match screen {
-            Screen::MainMenu => draw_main_menu(
-                map.as_ref(),
-                session.player_country.is_some(),
-                session.clock.date,
-                &mut hud.load_requested,
-            ),
+            Screen::MainMenu => vulkan::ui::draw(|ctx| {
+                crate::egui_menu::draw_main_menu(
+                    ctx,
+                    session.player_country.is_some(),
+                    session.clock.date,
+                    &mut hud.load_requested,
+                )
+            }),
             Screen::CountrySelect => {
                 let old_scenario = scenario_choice;
                 let mut retry_requested = false;
-                let next = draw_country_select(
-                    &session.world,
-                    &session.military,
-                    map.as_ref(),
-                    &mut country_choice,
-                    &mut country_page,
-                    &mut scenario_choice,
-                    research_dataset
-                        .as_ref()
-                        .map_or(&[], |d| d.bookmarks.as_slice()),
-                    &load_error,
-                    &mut retry_requested,
-                );
+                let next = vulkan::ui::draw(|ctx| {
+                    crate::egui_menu::draw_country_select(
+                        ctx,
+                        &session.world,
+                        &session.military,
+                        &mut country_choice,
+                        &mut country_page,
+                        &mut scenario_choice,
+                        research_dataset
+                            .as_ref()
+                            .map_or(&[], |d| d.bookmarks.as_slice()),
+                        &load_error,
+                        &mut retry_requested,
+                    )
+                });
                 if old_scenario != scenario_choice || retry_requested {
                     match start_session(scenario_choice) {
                         Ok(fresh) => {
@@ -3742,23 +3280,36 @@ async fn game_main() {
                     )
                 };
                 perf.mark("draw_map_ui");
-                focus_ui::draw(&mut hud);
-                campaign_events_ui::draw(selected_country.as_deref(), focus_campaign, &mut hud);
-                war_overview_ui::draw(
-                    &mut hud,
-                    world,
-                    military,
-                    peace_state,
-                    research_world,
-                    selected_country.as_deref(),
-                );
-                peace_ui::draw(
-                    peace_state,
-                    world,
-                    military,
-                    selected_country.as_deref(),
-                    &mut peace_view,
-                );
+                vulkan::ui::draw(|ctx| crate::egui_focus::draw(ctx, &mut hud));
+                vulkan::ui::draw(|ctx| {
+                    crate::egui_panel::draw_decisions(
+                        ctx,
+                        &mut hud,
+                        selected_country.as_deref(),
+                        focus_campaign,
+                    )
+                });
+                vulkan::ui::draw(|ctx| {
+                    crate::egui_war::draw(
+                        ctx,
+                        &mut hud,
+                        world,
+                        military,
+                        peace_state,
+                        research_world,
+                        selected_country.as_deref(),
+                    )
+                });
+                vulkan::ui::draw(|ctx| {
+                    crate::egui_peace::draw(
+                        ctx,
+                        peace_state,
+                        world,
+                        military,
+                        selected_country.as_deref(),
+                        &mut peace_view,
+                    )
+                });
                 perf.mark("panels");
                 if let Some(current_map) = map.as_mut() {
                     let (mouse_x, mouse_y) = mouse_position();
@@ -4317,7 +3868,7 @@ async fn game_main() {
                 }
                 rendered_screen
             }
-            Screen::Settings => draw_settings(),
+            Screen::Settings => vulkan::ui::draw(|ctx| crate::egui_menu::draw_settings(ctx)),
         };
         // Files can be added after launch. Retry the headless import when the
         // user returns to a campaign screen from the menu, preserving a live party.
@@ -4340,7 +3891,6 @@ async fn game_main() {
             }
         }
         screen = next_screen;
-        hoi_ui::draw_tooltips();
         perf.end_frame();
         if perf.enabled {
             // Opt-in speed audit: every two real seconds compare simulated

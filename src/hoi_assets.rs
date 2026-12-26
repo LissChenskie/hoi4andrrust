@@ -23,7 +23,7 @@ fn path(kind: &str, key: &str) -> Option<String> {
     if !matches!(
         kind,
         "research" | "equipment" | "portraits" | "flags" | "focus" | "army"
-        | "construction" | "production"
+        | "construction" | "production" | "division_icons"
     ) || !safe(key)
     {
         return None;
@@ -110,58 +110,35 @@ fn aliases(kind: &str, key: &str) -> Vec<String> {
     }
     out
 }
-fn get(kind: &str, key: &str) -> Option<Texture2D> {
-    let file = path(kind, key)?;
-    let tick = ACCESS.with(|access| {
-        let value = access.get().wrapping_add(1);
-        access.set(value);
-        value
-    });
-    PREVIEWS.with(|cell| {
-        let mut previews = cell.borrow_mut();
-        if let Some((texture, access)) = previews.get_mut(&file) {
-            *access = tick;
-            return texture.clone();
-        }
-        // Bound GPU memory on older mobile devices. Evict least-recently-used
-        // icons instead of permanently disabling graphics after 320 lookups.
-        if previews.len() >= 320 {
-            if let Some(oldest) = previews
-                .iter()
-                .min_by_key(|(_, (_, last))| *last)
-                .map(|(name, _)| name.clone())
-            {
-                previews.remove(&oldest);
-            }
-        }
-        let texture = image::open(&file).ok().and_then(|image| {
-            let rgba = image.to_rgba8();
-            if rgba.width() == 0 || rgba.height() == 0 || rgba.width() > 256 || rgba.height() > 256
-            {
-                return None;
-            }
-            let t = Texture2D::from_rgba8(rgba.width() as u16, rgba.height() as u16, rgba.as_raw());
-            t.set_filter(FilterMode::Linear);
-            Some(t)
-        });
-        previews.insert(file, (texture.clone(), tick));
-        texture
-    })
-}
 /// RGBA preview for the open-source egui HUD. Returns the first alias found.
 pub fn rgba(kind: &str, key: &str) -> Option<(u32, u32, Vec<u8>)> {
     for candidate in aliases(kind, key) {
         let Some(file) = path(kind, &candidate) else {
             continue;
         };
-        if let Ok(image) = image::open(&file) {
-            let rgba = image.to_rgba8();
-            if rgba.width() > 0 && rgba.height() <= 256 && rgba.width() <= 256 {
-                return Some((rgba.width(), rgba.height(), rgba.into_raw()));
+        if let Some(rgba) = load_small(&file) {
+            return Some(rgba);
+        }
+        // Flags in an installed HOI4 are TGA, not PNG. Read them directly from
+        // the read-only local game data for the open-source egui HUD.
+        if kind == "flags" {
+            let tga = format!("data/hoi4/gfx/flags/{candidate}.tga");
+            if let Some(rgba) = load_small(&tga) {
+                return Some(rgba);
             }
         }
     }
     None
+}
+
+fn load_small(file: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let image = image::open(file).ok()?;
+    let rgba = image.to_rgba8();
+    if rgba.width() > 0 && rgba.height() <= 512 && rgba.width() <= 512 {
+        Some((rgba.width(), rgba.height(), rgba.into_raw()))
+    } else {
+        None
+    }
 }
 
 /// Cache egui texture handles so imported icons upload once per session.
@@ -185,54 +162,6 @@ pub fn egui_texture(ctx: &vulkan::egui::Context, kind: &str, key: &str) -> Optio
     })
 }
 
-pub fn draw(kind: &str, key: &str, r: Rect) -> bool {
-    if r.w <= 1. || r.h <= 1. {
-        return false;
-    }
-    for candidate in aliases(kind, key) {
-        let Some(texture) = get(kind, &candidate) else {
-            continue;
-        };
-        let scale = (r.w / texture.width()).min(r.h / texture.height());
-        let w = texture.width() * scale;
-        let h = texture.height() * scale;
-        draw_texture_ex(
-            &texture,
-            r.x + (r.w - w) * 0.5,
-            r.y + (r.h - h) * 0.5,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(vec2(w, h)),
-                ..Default::default()
-            },
-        );
-        return true;
-    }
-    false
-}
-/// Candidate aliases cover GFX_name, GFX_name_medium and GFX_name_small.
-pub fn draw_equipment(key: &str, r: Rect) -> bool {
-    draw("equipment", key, r)
-}
-pub fn draw_technology(key: &str, r: Rect) -> bool {
-    draw("research", key, r)
-}
-pub fn portrait(character_id: &str, r: Rect) -> bool {
-    draw("portraits", character_id, r)
-}
-pub fn country_portrait(tag: &str, r: Rect) -> bool {
-    draw("portraits", &format!("country_{tag}"), r)
-}
-/// Command-bar icon imported from the installed HOI4 interface.
-pub fn command_icon(key: &str, r: Rect) -> bool {
-    draw("army", key, r)
-}
-pub fn construction_icon(key: &str, r: Rect) -> bool {
-    draw("construction", key, r)
-}
-pub fn production_icon(key: &str, r: Rect) -> bool {
-    draw("production", key, r)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +171,12 @@ mod tests {
         assert!(path("portraits", "GER_erwin_rommel").is_some());
         assert!(path("research", "../../etc/passwd").is_none());
         assert!(path("gfx", "something").is_none());
+    }
+    #[test]
+    fn icon_filenames_cannot_traverse_game_directories() {
+        assert!(safe("light_armor"));
+        assert!(!safe("../../private"));
+        assert!(!safe("unit:bad"));
     }
     #[test]
     fn focus_icon_keys_resolve_to_imported_files() {

@@ -664,6 +664,7 @@ pub(crate) fn set_scissor_px(rect: Option<(i32, i32, i32, i32)>) {
 }
 
 pub(crate) fn begin_frame() {
+    crate::ui::begin_frame();
     DRAW.with(|draw| {
         let mut draw = draw.borrow_mut();
         draw.vertices.clear();

@@ -1,9 +1,7 @@
 //! Cached world-space order geometry. Animation only samples existing paths;
 //! it never changes orders, performs pathfinding or advances the combat clock.
 use crate::{
-    army_ui::ArmyView,
     frontline::FrontEdge,
-    hoi_ui as ui,
     operations::{Activation, OrderType},
     warfare::Warfare,
     world::World,
@@ -490,7 +488,7 @@ impl OrderMap {
             .next()
     }
 }
-fn screen_path(world: &World, path: &[Vec2], source: Rect, area: Rect) -> Vec<Vec2> {
+pub(crate) fn screen_path(world: &World, path: &[Vec2], source: Rect, area: Rect) -> Vec<Vec2> {
     let shift = if world.geography.wrap_x {
         let width = world.geography.width.max(1) as f32;
         ((source.center().x - path.first().map_or(0.0, |p| p.x)) / width).round() * width
@@ -506,7 +504,7 @@ fn screen_path(world: &World, path: &[Vec2], source: Rect, area: Rect) -> Vec<Ve
         })
         .collect()
 }
-fn stroke(path: &[Vec2], width: f32, color: Color) {
+pub(crate) fn stroke_with(path: &[Vec2], width: f32, mut triangle: impl FnMut(Vec2, Vec2, Vec2)) {
     if path.len() < 2 {
         return;
     }
@@ -536,13 +534,13 @@ fn stroke(path: &[Vec2], width: f32, color: Color) {
         let left = point + offset;
         let right = point - offset;
         if let Some((a, b)) = previous {
-            draw_triangle(a, b, left, color);
-            draw_triangle(b, right, left, color);
+            triangle(a, b, left);
+            triangle(b, right, left);
         }
         previous = Some((left, right));
     }
 }
-fn prefix(path: &[Vec2], distance: f32) -> Vec<Vec2> {
+pub(crate) fn prefix(path: &[Vec2], distance: f32) -> Vec<Vec2> {
     let mut result = Vec::new();
     let mut length = 0.0;
     if let Some(&p) = path.first() {
@@ -559,233 +557,18 @@ fn prefix(path: &[Vec2], distance: f32) -> Vec<Vec2> {
     }
     result
 }
-fn marker(p: Vec2, t: Vec2, color: Color, size: f32) {
+pub(crate) fn marker_with(p: Vec2, t: Vec2, size: f32, mut line: impl FnMut(Vec2, Vec2)) {
     let n = vec2(-t.y, t.x);
-    draw_line(
-        (p - t * size + n * size * 0.65).x,
-        (p - t * size + n * size * 0.65).y,
-        p.x,
-        p.y,
-        2.2,
-        color,
-    );
-    draw_line(
-        (p - t * size - n * size * 0.65).x,
-        (p - t * size - n * size * 0.65).y,
-        p.x,
-        p.y,
-        2.2,
-        color,
-    );
+    line(p - t * size + n * size * 0.65, p);
+    line(p - t * size - n * size * 0.65, p);
 }
-pub fn animation_phase(state: Activation, paused: bool, time: f64) -> f32 {
+pub(crate) fn animation_phase(state: Activation, paused: bool, time: f64) -> f32 {
     if state == Activation::Executing && !paused {
         (time as f32 * 22.0) % 28.0
     } else {
         0.0
     }
 }
-pub fn draw(
-    world: &World,
-    w: &Warfare,
-    view: &mut ArmyView,
-    tag: &str,
-    source: Rect,
-    area: Rect,
-    time: f64,
-    paused: bool,
-) {
-    view.order_map.sync(world, w, tag);
-    let _clip = ui::clip(area);
-    for shape in &view.order_map.shapes {
-        let Some(army) = w.command.armies.get(&shape.army) else {
-            continue;
-        };
-        let base = Color::from_rgba(army.color[0], army.color[1], army.color[2], 255);
-        let editing = view.order_handle.is_some_and(|h| h.order == shape.order)
-            || match shape.order {
-                OrderRef::Front(id) => {
-                    view.selected_front == Some(id)
-                        && view.plan_tool == Some(crate::battle_plan_ui::Tool::Front)
-                        && !view.draw_new_front
-                        && !view.front_preview.is_empty()
-                }
-                OrderRef::Plan(id) => {
-                    view.selected_plan == Some(id)
-                        && matches!(
-                            view.plan_tool,
-                            Some(
-                                crate::battle_plan_ui::Tool::Offensive
-                                    | crate::battle_plan_ui::Tool::Spearhead
-                                    | crate::battle_plan_ui::Tool::EditPlan
-                            )
-                        )
-                        && !view.line_preview.is_empty()
-                }
-            };
-        if editing {
-            continue;
-        }
-        let selected = match shape.order {
-            OrderRef::Front(id) => view.selected_front == Some(id),
-            OrderRef::Plan(id) => view.selected_plan == Some(id),
-        };
-        let hovered = view.order_hover == Some(shape.order);
-        if let OrderRef::Plan(id) = shape.order {
-            let Some(p) = w.plans.plans.get(&id) else {
-                continue;
-            };
-            if p.activation == Activation::Completed && !selected {
-                continue;
-            }
-            let active = p.activation == Activation::Executing;
-            let color = if active {
-                Color::new(
-                    (base.r + 0.18).min(1.0),
-                    (base.g + 0.18).min(1.0),
-                    (base.b + 0.12).min(1.0),
-                    1.0,
-                )
-            } else if p.activation == Activation::Paused {
-                ui::MUTED
-            } else {
-                base
-            };
-            let phase = animation_phase(p.activation, paused, time);
-            for path in &shape.paths {
-                let p = screen_path(world, path, source, area);
-                if p.len() == 1 {
-                    draw_circle_lines(p[0].x, p[0].y, 10.0, 3.0, color);
-                } else {
-                    stroke(
-                        &p,
-                        if selected || hovered { 17.0 } else { 13.0 },
-                        Color::new(0.02, 0.04, 0.04, 0.85),
-                    );
-                    stroke(
-                        &p,
-                        if selected || hovered { 12.0 } else { 8.0 },
-                        Color::new(color.r, color.g, color.b, 0.55),
-                    );
-                    let mut d = phase;
-                    while d < length(&p) {
-                        let (q, t) = sample(&p, d);
-                        let n = vec2(-t.y, t.x);
-                        draw_line(
-                            (q - n * 5.0 - t * 3.0).x,
-                            (q - n * 5.0 - t * 3.0).y,
-                            (q + n * 5.0 + t * 3.0).x,
-                            (q + n * 5.0 + t * 3.0).y,
-                            2.0,
-                            color,
-                        );
-                        d += 28.0;
-                    }
-                }
-            }
-            for path in &shape.arrows {
-                let points = screen_path(world, path, source, area);
-                let total = length(&points);
-                if total < 8.0 {
-                    continue;
-                }
-                let width = (total * 0.18).clamp(
-                    12.0,
-                    if p.order_type == OrderType::Spearhead {
-                        18.0
-                    } else {
-                        34.0
-                    },
-                );
-                let (tip, t) = sample(&points, total);
-                let n = vec2(-t.y, t.x);
-                let head = (width * 1.3).min(total * 0.4);
-                let body = prefix(&points, total - head);
-                stroke(&body, width + 4.0, Color::new(0.01, 0.025, 0.025, 0.8));
-                stroke(&body, width, Color::new(color.r, color.g, color.b, 0.65));
-                draw_triangle(
-                    tip + t * 2.0,
-                    tip - t * (head + 2.0) + n * (width + 2.0),
-                    tip - t * (head + 2.0) - n * (width + 2.0),
-                    Color::new(0.01, 0.025, 0.025, 0.8),
-                );
-                draw_triangle(
-                    tip,
-                    tip - t * head + n * width,
-                    tip - t * head - n * width,
-                    Color::new(color.r, color.g, color.b, 0.65),
-                );
-                let mut d = phase + 10.0;
-                while d < total - head * 0.6 {
-                    let (q, t) = sample(&points, d);
-                    marker(q, t, if active { WHITE } else { color }, width * 0.24);
-                    d += 28.0;
-                }
-            }
-            if selected || active || hovered {
-                let mut a = screen_path(world, &[shape.label], source, area)[0] + vec2(10.0, -65.0);
-                let title = format!(
-                    "{} · {} #{}{}",
-                    p.activation.label(),
-                    p.order_type.label(),
-                    id,
-                    if active && paused {
-                        " · ПАУЗА"
-                    } else {
-                        ""
-                    }
-                );
-                let width = (crate::measure_ui_text(&title, 12).width + 14.0).min(area.w - 10.0);
-                a.x = a.x.clamp(
-                    area.x + 5.0,
-                    (area.right() - width - if area.w >= 760.0 { 220.0 } else { 5.0 })
-                        .max(area.x + 5.0),
-                );
-                draw_rectangle(a.x, a.y, width, 23.0, Color::new(0.02, 0.04, 0.04, 0.9));
-                ui::label(
-                    &title,
-                    Rect::new(a.x + 5.0, a.y + 3.0, width - 10.0, 18.0),
-                    12.0,
-                    color,
-                );
-            }
-        } else {
-            for (index, path) in shape.paths.iter().enumerate() {
-                let p = screen_path(world, path, source, area);
-                stroke(&p, if selected || hovered { 9.0 } else { 7.0 }, BLACK);
-                stroke(&p, if selected || hovered { 5.0 } else { 3.0 }, base);
-                let mut d = 10.0;
-                while d < length(&p) {
-                    let (q, t) = sample(&p, d);
-                    let n = vec2(-t.y, t.x) * shape.signs[index];
-                    draw_triangle(q - t * 3.5, q + t * 3.5, q + n * 8.0, base);
-                    d += 22.0;
-                }
-            }
-        }
-        if (selected || hovered) && matches!(shape.order, OrderRef::Front(_)) {
-            let a = screen_path(world, &[shape.label], source, area)[0] + vec2(12.0, 8.0);
-            let count = w.command.members(shape.army).count();
-            let title = format!("{} · {} див. · ФРОНТ", army.name, count);
-            let width = crate::measure_ui_text(&title, 11).width + 12.0;
-            draw_rectangle(a.x, a.y, width, 21.0, Color::new(0.02, 0.04, 0.04, 0.9));
-            ui::label(
-                &title,
-                Rect::new(a.x + 4.0, a.y + 2.0, width - 8.0, 17.0),
-                11.0,
-                base,
-            );
-        }
-        if selected {
-            for h in &shape.handles {
-                let p = handle_screen(world, h, source, area);
-                draw_circle(p.x, p.y, 7.0, BLACK);
-                draw_circle_lines(p.x, p.y, 5.0, 2.0, WHITE);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

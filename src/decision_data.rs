@@ -30,7 +30,7 @@ pub fn definition<'a>(cat: &'a ResearchCatalogue, id: &str) -> Result<&'a Decisi
     if let Err(e) = record.validation.get_or_init(|| check(&record.raw, false)) {
         return Err(e.clone());
     }
-    let category = category(cat, &record.category)?;
+    let _category = category(cat, &record.category)?;
     Ok(record)
 }
 pub fn category<'a>(cat: &'a ResearchCatalogue, id: &str) -> Result<&'a DecisionRecord, String> {

@@ -2,7 +2,7 @@
 //! Numeric source data are imported. Native-game differential parity is separate.
 use crate::{
     campaign::CountryPolitics,
-    pdx::{self, Entry},
+    pdx::Entry,
     research::ResearchCatalogue,
     session::GameSession,
 };
@@ -378,6 +378,7 @@ impl GameSession {
 }
 #[cfg(test)]
 mod tests {
+    use crate::pdx;
     #[test]
     fn effective_values_follow_modifiers_inside_the_unit_interval() {
         assert!((super::effective(0.5, 0.2) - 0.7).abs() < 1e-12);

@@ -1776,7 +1776,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn ai_will_do_applies_base_add_factor_and_conditional_modifiers() {
-        let (mut s, mut cat, rules) = prepared();
+        let (s, mut cat, rules) = prepared();
         add_focus(
             &mut cat,
             "weighted",
