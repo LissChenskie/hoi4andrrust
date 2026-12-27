@@ -982,15 +982,18 @@ pub(crate) fn present() {
             }
         }
         let (paint_jobs, textures_delta) = crate::ui::take_paint();
+        // Texture uploads (in particular egui's font atlas) must be processed
+        // even on frames without paint jobs: egui sends the full allocation on
+        // the first frame and incremental sub-rectangles afterwards.
+        for (id, delta) in &textures_delta.set {
+            gfx.egui_renderer
+                .update_texture(&gfx.device, &gfx.queue, *id, delta);
+        }
+        for id in &textures_delta.free {
+            gfx.egui_renderer.free_texture(id);
+        }
         if !paint_jobs.is_empty() {
             let descriptor = crate::ui::screen_descriptor(width, height);
-            for (id, delta) in &textures_delta.set {
-                gfx.egui_renderer
-                    .update_texture(&gfx.device, &gfx.queue, *id, delta);
-            }
-            for id in &textures_delta.free {
-                gfx.egui_renderer.free_texture(id);
-            }
             let _command_buffers = gfx.egui_renderer.update_buffers(
                 &gfx.device,
                 &gfx.queue,

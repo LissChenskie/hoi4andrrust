@@ -44,6 +44,20 @@ pub(crate) fn attach(window: &Window) {
     let ctx = context();
     let scale = window.scale_factor() as f32;
     PIXELS_PER_POINT.set(scale.max(0.25));
+    // Use the local condensed UI font (with Cyrillic) when available; otherwise
+    // keep egui's bundled default fonts so text is always tessellated.
+    if let Ok(bytes) = std::fs::read("data/hoi4/gfx/fonts/RobotoCondensed-Regular.ttf") {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts
+            .font_data
+            .insert("ui-condensed".into(), egui::FontData::from_owned(bytes));
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "ui-condensed".into());
+        ctx.set_fonts(fonts);
+    }
     let state = egui_winit::State::new(
         ctx,
         ViewportId::ROOT,

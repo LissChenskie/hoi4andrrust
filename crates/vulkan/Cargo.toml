@@ -17,7 +17,7 @@ fontdue = "0.9"
 bytemuck = { version = "1", features = ["derive"] }
 # Open-source immediate-mode UI layer (MIT/Apache-2.0) for the HOI4-style
 # campaign shell, tooltips, scrolling and touch-sized controls.
-egui = { version = "0.27", default-features = false, features = ["bytemuck"] }
+egui = { version = "0.27", default-features = false, features = ["bytemuck", "default_fonts"] }
 egui-winit = { version = "0.27", default-features = false }
 egui-wgpu = { version = "0.27", default-features = false }
 
