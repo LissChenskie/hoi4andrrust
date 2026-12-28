@@ -985,12 +985,14 @@ pub(crate) fn present() {
         // Texture uploads (in particular egui's font atlas) must be processed
         // even on frames without paint jobs: egui sends the full allocation on
         // the first frame and incremental sub-rectangles afterwards.
+        // Free removed textures before uploading new ones so a released id is
+        // never deleted again after a subsequent upload in the same frame.
+        for id in &textures_delta.free {
+            gfx.egui_renderer.free_texture(id);
+        }
         for (id, delta) in &textures_delta.set {
             gfx.egui_renderer
                 .update_texture(&gfx.device, &gfx.queue, *id, delta);
-        }
-        for id in &textures_delta.free {
-            gfx.egui_renderer.free_texture(id);
         }
         if !paint_jobs.is_empty() {
             let descriptor = crate::ui::screen_descriptor(width, height);

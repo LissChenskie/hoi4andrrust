@@ -4,6 +4,7 @@
 //! and `render::present()` paints the resulting meshes over the map.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 pub use egui;
 pub use egui::{Color32, Context, FontId, RichText, TextureId, ViewportId};
@@ -16,27 +17,23 @@ use winit::window::Window;
 thread_local! {
     static CONTEXT: Context = Context::default();
     static STATE: RefCell<Option<egui_winit::State>> = const { RefCell::new(None) };
-    static PAINT: RefCell<(Vec<ClippedPrimitive>, TexturesDelta)> =
-        RefCell::new((Vec::new(), TexturesDelta::default()));
     static FRAME_INPUT: RefCell<Option<egui::RawInput>> = const { RefCell::new(None) };
+    static FRAME_BEGUN: RefCell<bool> = const { RefCell::new(false) };
     static TOUCH_POINTS: RefCell<Vec<(u64, egui::Pos2)>> = const { RefCell::new(Vec::new()) };
     static PIXELS_PER_POINT: Cell<f32> = const { Cell::new(1.0) };
+    static TEXTURE_HANDLES: RefCell<HashMap<String, egui::TextureHandle>> =
+        RefCell::new(HashMap::new());
 }
 
 pub fn context() -> Context {
     CONTEXT.with(|ctx| ctx.clone())
 }
 
-/// Reset per-frame egui input and paint accumulation before a new game frame.
-/// Multiple `draw` calls may register independent HUD layers in the same frame;
-/// only the first receives the frame's winit events, and all shapes are painted.
+/// Reset per-frame egui input state before a new game frame.
+/// All `ui::draw` layers within one frame share a single egui frame.
 pub(crate) fn begin_frame() {
     FRAME_INPUT.with(|slot| *slot.borrow_mut() = None);
-    PAINT.with(|slot| {
-        let mut paint = slot.borrow_mut();
-        paint.0.clear();
-        paint.1 = TexturesDelta::default();
-    });
+    FRAME_BEGUN.with(|slot| *slot.borrow_mut() = false);
 }
 
 /// Initialize the winit bridge once the native window exists.
@@ -113,52 +110,64 @@ pub fn wants_keyboard() -> bool {
     CONTEXT.with(|ctx| ctx.wants_keyboard_input())
 }
 
-/// Run one egui layer. Multiple layers per frame share the frame's winit
-/// events (delivered to the first call) and accumulate paint for `present()`.
-/// The closure returns whatever it wants; callers read state from the context.
-pub fn draw<F: FnOnce(&Context) -> T, T>(f: F) -> T {
+/// Pull this frame's winit input on the first `draw` call.
+fn ensure_frame_input() {
+    if FRAME_INPUT.with(|slot| slot.borrow().is_some()) {
+        return;
+    }
+    let input = STATE.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .zip(crate::window::window().as_ref())
+            .map(|(state, window)| state.take_egui_input(window))
+    });
+    let input = input.unwrap_or_default();
+    FRAME_INPUT.with(|slot| {
+        *slot.borrow_mut() = Some(input);
+    });
+}
+
+/// Start the egui frame exactly once per game frame: all HUD layers drawn
+/// within one frame share the same `InputState`, so clicks are seen by every
+/// layer exactly once (press + release in the same frame).
+fn frame_begun() -> bool {
+    FRAME_BEGUN.with(|slot| *slot.borrow())
+}
+
+fn set_frame_begun(v: bool) {
+    FRAME_BEGUN.with(|slot| *slot.borrow_mut() = v);
+}
+
+fn ensure_frame_begun() {
+    if frame_begun() {
+        return;
+    }
+    let input = FRAME_INPUT.with(|slot| slot.borrow_mut().take());
     let ctx = context();
-    let input = FRAME_INPUT.with(|slot| {
-        let mut frame = slot.borrow_mut();
-        if let Some(cached) = frame.as_mut() {
-            let mut repeated = cached.clone();
-            repeated.events.clear();
-            repeated
-        } else {
-            let input = STATE.with(|slot| {
-                let current = crate::window::window();
-                slot.borrow_mut()
-                    .as_mut()
-                    .zip(current.as_ref())
-                    .map(|(state, window)| state.take_egui_input(window))
-            });
-            let input = input.unwrap_or_default();
-            *frame = Some(input.clone());
-            input
-        }
-    });
-    let mut result: Option<T> = None;
-    let full = ctx.run(input, |ctx| {
-        let value = f(ctx);
-        result = Some(value);
-    });
-    let primitives = ctx.tessellate(full.shapes, full.pixels_per_point);
-    PAINT.with(|slot| {
-        let mut paint = slot.borrow_mut();
-        paint.0.extend(primitives);
-        paint.1.append(full.textures_delta);
-    });
-    result.expect("egui closure result")
+    if let Some(input) = input {
+        ctx.begin_frame(input);
+    }
+    set_frame_begun(true);
+}
+
+/// Run one egui layer. Multiple layers per frame share the frame's winit
+/// events and are registered on the same egui frame; callers read state
+/// from the context.
+pub fn draw<F: FnOnce(&Context) -> T, T>(f: F) -> T {
+    ensure_frame_input();
+    ensure_frame_begun();
+    f(&context())
 }
 
 pub(crate) fn take_paint() -> (Vec<ClippedPrimitive>, TexturesDelta) {
-    PAINT.with(|slot| {
-        let mut paint = slot.borrow_mut();
-        (
-            std::mem::take(&mut paint.0),
-            std::mem::replace(&mut paint.1, TexturesDelta::default()),
-        )
-    })
+    if !frame_begun() {
+        return (Vec::new(), TexturesDelta::default());
+    }
+    let ctx = context();
+    let full = ctx.end_frame();
+    let primitives = ctx.tessellate(full.shapes, full.pixels_per_point);
+    set_frame_begun(false);
+    (primitives, full.textures_delta)
 }
 
 pub(crate) fn screen_descriptor(width: u32, height: u32) -> ScreenDescriptor {
@@ -169,15 +178,19 @@ pub(crate) fn screen_descriptor(width: u32, height: u32) -> ScreenDescriptor {
 }
 
 /// Load an RGBA8 image into egui's texture cache.
+///
+/// egui releases a `TextureId` as soon as its `TextureHandle` is dropped, so
+/// handles must outlive the frame that uploaded them. Keep them alive for the
+/// session; callers reuse the returned id for every later frame.
 pub fn load_rgba(ctx: &Context, name: &str, width: u32, height: u32, rgba: &[u8]) -> TextureId {
     let color_image = egui::ColorImage::from_rgba_unmultiplied(
         [width as usize, height as usize],
         rgba,
     );
-    ctx.load_texture(
-        name,
-        color_image,
-        egui::TextureOptions::LINEAR,
-    )
-    .id()
+    let handle = ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR);
+    let id = handle.id();
+    TEXTURE_HANDLES.with(|slot| {
+        slot.borrow_mut().insert(name.to_owned(), handle);
+    });
+    id
 }
